@@ -1,0 +1,71 @@
+name: Test
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  unit:
+    name: Format, Vet & Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Check formatting
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted files:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run unit tests
+        run: go test -race -cover -v ./...
+
+  e2e:
+    name: End-to-End Tests (Docker ntfy)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Start local ntfy container
+        run: |
+          docker run -d --rm \
+            --name authfy-ntfy-e2e \
+            -p 127.0.0.1:2586:80 \
+            binwiederhier/ntfy:latest serve
+
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:2586/v1/health >/dev/null 2>&1; then
+              exit 0
+            fi
+            sleep 0.5
+          done
+          echo "ntfy container did not become healthy in time"
+          docker logs authfy-ntfy-e2e || true
+          exit 1
+
+      - name: Run E2E tests
+        env:
+          AUTHFY_E2E_URL: http://127.0.0.1:2586
+        run: go test -race -v -run TestE2E ./cmd/authfy
+
+      - name: Stop ntfy container
+        if: always()
+        run: docker stop authfy-ntfy-e2e || true

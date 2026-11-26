@@ -1,0 +1,6 @@
+/authfy
+/dist/
+*.out
+*.test
+authfy_config.json
+.env*

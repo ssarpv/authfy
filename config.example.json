@@ -1,0 +1,15 @@
+{
+  "ntfy_base_url": "https://ntfy.example.com",
+  "ntfy_token": "tk_replace_with_restricted_token",
+  "ntfy_username": "",
+  "ntfy_password": "",
+  "ntfy_base_topic": "authfy-",
+  "ntfy_request_topic": "ssh-2fa",
+  "auth_timeout": 30,
+  "log_path": "/var/log/authfy/auth.log",
+  "whitelisted_ips": [
+    "127.0.0.1",
+    "::1",
+    "192.168.1.0/24"
+  ]
+}

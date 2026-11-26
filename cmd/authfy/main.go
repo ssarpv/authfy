@@ -1,0 +1,159 @@
+// SPDX-FileCopyrightText: 2026 sarp
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Command authfy is a PAM exec 2FA authenticator backed by ntfy push notifications.
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+	"uuid"
+
+	"github.com/ssarpv/authfy/internal/auth"
+	"github.com/ssarpv/authfy/internal/config"
+	"github.com/ssarpv/authfy/internal/ntfy"
+)
+
+var (
+	version = "dev"
+	commit  = "none"
+	date    = "unknown"
+)
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	os.Exit(run(ctx, os.Args[1:], os.Getenv, os.Stdout, os.Stderr))
+}
+
+func run(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("authfy", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	var (
+		cfgPath     string
+		showVersion bool
+		checkConfig bool
+	)
+	fs.StringVar(&cfgPath, "config", config.DefaultConfigPath, "path to configuration file")
+	fs.StringVar(&cfgPath, "c", config.DefaultConfigPath, "path to configuration file (shorthand)")
+	fs.BoolVar(&showVersion, "version", false, "print version information and exit")
+	fs.BoolVar(&showVersion, "v", false, "print version information and exit (shorthand)")
+	fs.BoolVar(&checkConfig, "check", false, "validate configuration file and exit")
+
+	if err := fs.Parse(args); err != nil {
+		return 1
+	}
+
+	if showVersion {
+		fmt.Fprintf(stdout, "authfy %s (commit %s, built %s)\nLicense GPLv3+: GNU GPL version 3 or later <https://gnu.org/licenses/gpl.html>\n", version, commit, date)
+		return 0
+	}
+
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "authfy: failed to load config: %v\n", err)
+		return 1
+	}
+
+	if checkConfig {
+		fmt.Fprintln(stdout, "config OK")
+		return 0
+	}
+
+	request := auth.Request{
+		User:      getenv("PAM_USER"),
+		RHost:     getenv("PAM_RHOST"),
+		PAMType:   getenv("PAM_TYPE"),
+		RequestID: uuid.New().String(),
+	}
+
+	if request.PAMType != "auth" {
+		fmt.Fprintf(stderr, "authfy: unsupported PAM_TYPE %q\n", request.PAMType)
+		return 1
+	}
+
+	if cfg.IsWhitelisted(request.RHost) {
+		auth.RecordWhitelist(&request, cfg, stderr)
+		return 0
+	}
+
+	ntfyClient := ntfy.NewClient(cfg)
+	responseTopic := fmt.Sprintf("%s%s", cfg.NtfyTopicBase, request.RequestID)
+	actionURL := ntfyClient.BuildTopicURL(responseTopic)
+	actionHeaders := ntfyClient.ActionHeaders()
+
+	notification := ntfy.Notification{
+		Topic:   fmt.Sprintf("%s%s", cfg.NtfyTopicBase, cfg.NtfyRequestTopic),
+		Message: fmt.Sprintf("For user %s from IP %s", request.User, request.RHost),
+		Title:   "Authentication request",
+		Actions: []ntfy.Action{
+			{
+				Action:  "http",
+				Label:   "Allow",
+				URL:     actionURL,
+				Method:  "POST",
+				Headers: actionHeaders,
+				Body:    "ACCEPT",
+				Clear:   false,
+			},
+			{
+				Action:  "http",
+				Label:   "Reject",
+				URL:     actionURL,
+				Method:  "POST",
+				Headers: actionHeaders,
+				Body:    "REJECT",
+				Clear:   false,
+			},
+		},
+		SequenceID: request.RequestID,
+	}
+
+	sub, err := ntfyClient.Subscribe(ctx, request.RequestID)
+	if err != nil {
+		fmt.Fprintf(stderr, "authfy: failed to subscribe to response topic: %v\n", err)
+		auth.RecordReject(context.Background(), nil, &request, cfg, true, stderr)
+		return 1
+	}
+	defer sub.Close()
+
+	if err := ntfyClient.Send(ctx, notification); err != nil {
+		fmt.Fprintf(stderr, "authfy: failed to send notification: %v\n", err)
+		auth.RecordReject(context.Background(), nil, &request, cfg, true, stderr)
+		return 1
+	}
+
+	response, err := sub.Wait()
+
+	// Use a fresh short-lived context for the final notification update so it still
+	// completes even if the parent context was cancelled by SIGTERM/SIGINT.
+	updateCtx, cancelUpdate := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancelUpdate()
+
+	if err != nil {
+		fmt.Fprintf(stderr, "authfy: failed waiting for response: %v\n", err)
+		auth.RecordReject(updateCtx, ntfyClient, &request, cfg, true, stderr)
+		return 1
+	}
+
+	switch strings.TrimSpace(response) {
+	case "ACCEPT":
+		auth.RecordAccept(updateCtx, ntfyClient, &request, cfg, false, stderr)
+		return 0
+	case "REJECT":
+		auth.RecordReject(updateCtx, ntfyClient, &request, cfg, false, stderr)
+		return 1
+	default:
+		auth.RecordReject(updateCtx, ntfyClient, &request, cfg, true, stderr)
+		return 1
+	}
+}

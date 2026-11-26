@@ -1,0 +1,541 @@
+// SPDX-FileCopyrightText: 2026 sarp
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ssarpv/authfy/internal/config"
+	"github.com/ssarpv/authfy/internal/ntfy"
+)
+
+type notificationToInspect struct {
+	Event   string        `json:"event"`
+	Message string        `json:"message"`
+	Actions []ntfy.Action `json:"actions"`
+}
+
+func runApp(t *testing.T, binPath, cfgPath, rhost string) int {
+	t.Helper()
+
+	cmd := exec.Command(binPath, "-c", cfgPath)
+	cmd.Env = append(os.Environ(),
+		"PAM_USER=alice",
+		"PAM_RHOST="+rhost,
+		"PAM_TYPE=auth")
+
+	err := cmd.Run()
+	if err == nil {
+		return 0
+	}
+
+	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
+		return exitErr.ExitCode()
+	}
+
+	t.Fatalf("failed to execute binary: %v", err)
+	return -1
+}
+
+func simulatePhoneAction(ctx context.Context, cfg config.Config, targetLabel string) (<-chan struct{}, <-chan error) {
+	ready := make(chan struct{})
+	errChan := make(chan error, 1)
+
+	go func() {
+		defer close(errChan)
+		endpoint := fmt.Sprintf("%s/%s%s/json",
+			strings.TrimRight(cfg.NtfyURL, "/"),
+			cfg.NtfyTopicBase,
+			cfg.NtfyRequestTopic)
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			errChan <- err
+			return
+		}
+
+		if cfg.NtfyToken != "" {
+			req.Header.Set("Authorization", "Bearer "+cfg.NtfyToken)
+		}
+
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			errChan <- err
+			return
+		}
+		defer res.Body.Close()
+
+		if res.StatusCode != http.StatusOK {
+			errChan <- fmt.Errorf("unexpected stream status: %d", res.StatusCode)
+			return
+		}
+
+		scanner := bufio.NewScanner(res.Body)
+		isReady := false
+
+		for scanner.Scan() {
+			line := scanner.Bytes()
+			if len(line) == 0 {
+				continue
+			}
+
+			var evt notificationToInspect
+			if err := json.Unmarshal(line, &evt); err != nil {
+				continue
+			}
+
+			if evt.Event == "open" && !isReady {
+				isReady = true
+				close(ready)
+				continue
+			}
+
+			if evt.Event == "message" {
+				for _, act := range evt.Actions {
+					if act.Label == targetLabel {
+						postReq, err := http.NewRequestWithContext(ctx, act.Method, act.URL, strings.NewReader(act.Body))
+						if err != nil {
+							errChan <- err
+							return
+						}
+						for k, v := range act.Headers {
+							postReq.Header.Set(k, v)
+						}
+
+						postRes, err := http.DefaultClient.Do(postReq)
+						if err != nil {
+							errChan <- err
+							return
+						}
+						postRes.Body.Close()
+
+						if postRes.StatusCode != http.StatusOK {
+							errChan <- fmt.Errorf("action %s failed with status: %d", act.Method, postRes.StatusCode)
+						}
+						return
+					}
+				}
+				errChan <- fmt.Errorf("action label %q not found in notification", targetLabel)
+				return
+			}
+		}
+
+		if err := scanner.Err(); err != nil {
+			errChan <- err
+		}
+	}()
+
+	return ready, errChan
+}
+
+func TestE2E(t *testing.T) {
+	ntfyURL := os.Getenv("AUTHFY_E2E_URL")
+	ntfyToken := os.Getenv("AUTHFY_E2E_TOKEN")
+	if ntfyURL == "" {
+		t.Skip("skipping E2E test: AUTHFY_E2E_URL not set")
+	}
+
+	tempDir := t.TempDir()
+	binPath := filepath.Join(tempDir, "authfy-test")
+
+	buildCmd := exec.Command("go", "build", "-o", binPath, ".")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("failed to compile binary: %v\nOutput: %s", err, string(out))
+	}
+
+	writeTestConfig := func(t *testing.T) (config.Config, string) {
+		t.Helper()
+		subDir := t.TempDir()
+		logPath := filepath.Join(subDir, "auth.log")
+		cfgPath := filepath.Join(subDir, "authfy_config.json")
+
+		cfg := config.Config{
+			NtfyURL:          ntfyURL,
+			NtfyToken:        ntfyToken,
+			NtfyTopicBase:    "e2e-",
+			NtfyRequestTopic: "ssh-2fa",
+			AuthTimeout:      2,
+			LogPath:          logPath,
+			WhitelistedIPs:   []string{"127.0.0.1"},
+		}
+
+		data, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatalf("failed to marshal config: %v", err)
+		}
+
+		if err := os.WriteFile(cfgPath, data, 0o600); err != nil {
+			t.Fatalf("failed to write config: %v", err)
+		}
+
+		return cfg, cfgPath
+	}
+
+	t.Run("Whitelist_Accept", func(t *testing.T) {
+		cfg, cfgPath := writeTestConfig(t)
+
+		code := runApp(t, binPath, cfgPath, "127.0.0.1")
+		if code != 0 {
+			t.Fatalf("expected exit code 0, got %d", code)
+		}
+
+		logData, err := os.ReadFile(cfg.LogPath)
+		if err != nil {
+			t.Fatalf("failed to read log file: %v", err)
+		}
+		if !strings.Contains(string(logData), "WHITELIST_ACCEPT: For user alice from 127.0.0.1") {
+			t.Errorf("unexpected log output: %s", string(logData))
+		}
+	})
+
+	t.Run("Explicit_Accept", func(t *testing.T) {
+		cfg, cfgPath := writeTestConfig(t)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		ready, errChan := simulatePhoneAction(ctx, cfg, "Allow")
+		select {
+		case <-ready:
+		case err := <-errChan:
+			t.Fatalf("phone responder failed before ready: %v", err)
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for phone responder to be ready: %v", ctx.Err())
+		}
+
+		code := runApp(t, binPath, cfgPath, "8.8.8.8")
+		if code != 0 {
+			t.Fatalf("expected exit code 0, got %d", code)
+		}
+
+		if err := <-errChan; err != nil {
+			t.Fatalf("phone responder error: %v", err)
+		}
+
+		logData, err := os.ReadFile(cfg.LogPath)
+		if err != nil {
+			t.Fatalf("failed to read log file: %v", err)
+		}
+		if !strings.Contains(string(logData), "EXPLICIT_ACCEPT: For user alice from 8.8.8.8") {
+			t.Errorf("unexpected log output: %s", string(logData))
+		}
+	})
+
+	t.Run("Explicit_Reject", func(t *testing.T) {
+		cfg, cfgPath := writeTestConfig(t)
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		ready, errChan := simulatePhoneAction(ctx, cfg, "Reject")
+		select {
+		case <-ready:
+		case err := <-errChan:
+			t.Fatalf("phone responder failed before ready: %v", err)
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for phone responder to be ready: %v", ctx.Err())
+		}
+
+		code := runApp(t, binPath, cfgPath, "8.8.8.8")
+		if code == 0 {
+			t.Fatalf("expected non-zero exit code on explicit reject, got 0")
+		}
+
+		if err := <-errChan; err != nil {
+			t.Fatalf("phone responder error: %v", err)
+		}
+
+		logData, err := os.ReadFile(cfg.LogPath)
+		if err != nil {
+			t.Fatalf("failed to read log file: %v", err)
+		}
+		if !strings.Contains(string(logData), "EXPLICIT_REJECT: For user alice from 8.8.8.8") {
+			t.Errorf("unexpected log output: %s", string(logData))
+		}
+	})
+
+	t.Run("Timeout_Implicit_Reject", func(t *testing.T) {
+		cfg, cfgPath := writeTestConfig(t)
+
+		code := runApp(t, binPath, cfgPath, "8.8.8.8")
+		if code == 0 {
+			t.Fatalf("expected non-zero exit code on timeout, got 0")
+		}
+
+		logData, err := os.ReadFile(cfg.LogPath)
+		if err != nil {
+			t.Fatalf("failed to read log file: %v", err)
+		}
+		if !strings.Contains(string(logData), "IMPLICIT_REJECT: For user alice from 8.8.8.8") {
+			t.Errorf("unexpected log output: %s", string(logData))
+		}
+	})
+}
+
+func TestCLI_Behavior(t *testing.T) {
+	tempDir := t.TempDir()
+	logPath := filepath.Join(tempDir, "auth.log")
+	cfgPath := filepath.Join(tempDir, "authfy_config.json")
+
+	cfg := config.Config{
+		NtfyURL:          "https://ntfy.example.com",
+		NtfyTopicBase:    "test-",
+		NtfyRequestTopic: "ssh-2fa",
+		AuthTimeout:      5,
+		LogPath:          logPath,
+		WhitelistedIPs:   []string{"127.0.0.1"},
+	}
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatalf("failed to marshal config: %v", err)
+	}
+	if err := os.WriteFile(cfgPath, data, 0o600); err != nil {
+		t.Fatalf("failed to write config: %v", err)
+	}
+
+	makeEnv := func(kv map[string]string) func(string) string {
+		return func(k string) string { return kv[k] }
+	}
+
+	t.Run("version flag", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := run(context.Background(), []string{"--version"}, makeEnv(nil), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("expected exit code 0, got %d (stderr: %s)", code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "authfy ") {
+			t.Errorf("unexpected version output: %q", stdout.String())
+		}
+	})
+
+	t.Run("check valid config", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := run(context.Background(), []string{"-c", cfgPath, "--check"}, makeEnv(nil), &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("expected exit code 0, got %d (stderr: %s)", code, stderr.String())
+		}
+		if !strings.Contains(stdout.String(), "config OK") {
+			t.Errorf("unexpected check output: %q", stdout.String())
+		}
+	})
+
+	t.Run("check invalid config fails", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := run(context.Background(), []string{"-c", filepath.Join(tempDir, "missing.json"), "--check"}, makeEnv(nil), &stdout, &stderr)
+		if code == 0 {
+			t.Fatal("expected non-zero exit code for missing config")
+		}
+	})
+
+	t.Run("long --config flag whitelisted", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		env := makeEnv(map[string]string{"PAM_USER": "alice", "PAM_RHOST": "127.0.0.1", "PAM_TYPE": "auth"})
+		code := run(context.Background(), []string{"--config", cfgPath}, env, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("expected exit code 0, got %d (stderr: %s)", code, stderr.String())
+		}
+	})
+
+	t.Run("short -c flag whitelisted", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		env := makeEnv(map[string]string{"PAM_USER": "alice", "PAM_RHOST": "127.0.0.1", "PAM_TYPE": "auth"})
+		code := run(context.Background(), []string{"-c", cfgPath}, env, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("expected exit code 0, got %d (stderr: %s)", code, stderr.String())
+		}
+	})
+
+	t.Run("empty PAM_TYPE fails closed", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		env := makeEnv(map[string]string{"PAM_USER": "alice", "PAM_RHOST": "127.0.0.1", "PAM_TYPE": ""})
+		code := run(context.Background(), []string{"-c", cfgPath}, env, &stdout, &stderr)
+		if code == 0 {
+			t.Fatal("expected non-zero exit code for empty PAM_TYPE, got 0")
+		}
+	})
+
+	t.Run("non-auth PAM_TYPE fails closed", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		env := makeEnv(map[string]string{"PAM_USER": "alice", "PAM_RHOST": "127.0.0.1", "PAM_TYPE": "account"})
+		code := run(context.Background(), []string{"-c", cfgPath}, env, &stdout, &stderr)
+		if code == 0 {
+			t.Fatal("expected non-zero exit code for PAM_TYPE=account, got 0")
+		}
+	})
+
+	t.Run("AUTHFY_CONFIG env var is ignored", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		missingCfg := filepath.Join(tempDir, "missing.json")
+		env := makeEnv(map[string]string{
+			"AUTHFY_CONFIG": cfgPath,
+			"PAM_USER":      "alice",
+			"PAM_RHOST":     "127.0.0.1",
+			"PAM_TYPE":      "auth",
+		})
+		code := run(context.Background(), []string{"-c", missingCfg}, env, &stdout, &stderr)
+		if code == 0 {
+			t.Fatal("expected non-zero exit code when -c points to missing file despite AUTHFY_CONFIG")
+		}
+	})
+}
+
+func TestRun_MockNtfyFlow(t *testing.T) {
+	tests := []struct {
+		name           string
+		reply          string
+		cancelCtx      bool
+		wantExitCode   int
+		wantLogEntry   string
+		wantFinalTitle string
+	}{
+		{
+			name:           "explicit accept",
+			reply:          "ACCEPT",
+			wantExitCode:   0,
+			wantLogEntry:   "EXPLICIT_ACCEPT: For user alice from 203.0.113.5",
+			wantFinalTitle: "EXPLICIT_ACCEPT",
+		},
+		{
+			name:           "explicit reject",
+			reply:          "REJECT",
+			wantExitCode:   1,
+			wantLogEntry:   "EXPLICIT_REJECT: For user alice from 203.0.113.5",
+			wantFinalTitle: "EXPLICIT_REJECT",
+		},
+		{
+			name:           "signal cancellation updates notification and rejects",
+			cancelCtx:      true,
+			wantExitCode:   1,
+			wantLogEntry:   "IMPLICIT_REJECT: For user alice from 203.0.113.5",
+			wantFinalTitle: "IMPLICIT_REJECT",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				mu         sync.Mutex
+				finalTitle string
+			)
+			sendReceived := make(chan struct{}, 1)
+
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/json"):
+					flusher, ok := w.(http.Flusher)
+					if !ok {
+						t.Error("expected ResponseWriter to implement http.Flusher")
+						return
+					}
+					w.WriteHeader(http.StatusOK)
+					fmt.Fprintln(w, `{"event":"open"}`)
+					flusher.Flush()
+
+					select {
+					case <-sendReceived:
+						if tc.reply != "" {
+							fmt.Fprintf(w, "{\"event\":\"message\",\"message\":%q}\n", tc.reply)
+							flusher.Flush()
+						} else {
+							<-r.Context().Done()
+						}
+					case <-r.Context().Done():
+					}
+				case r.Method == http.MethodPost && r.URL.Path == "/":
+					w.WriteHeader(http.StatusOK)
+					select {
+					case sendReceived <- struct{}{}:
+					default:
+					}
+				case r.Method == http.MethodPost && r.URL.Path == "/test-ssh-2fa":
+					mu.Lock()
+					finalTitle = r.Header.Get("X-Title")
+					mu.Unlock()
+					w.WriteHeader(http.StatusOK)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+
+			tempDir := t.TempDir()
+			logPath := filepath.Join(tempDir, "auth.log")
+			cfgPath := filepath.Join(tempDir, "authfy_config.json")
+			cfg := config.Config{
+				NtfyURL:          server.URL,
+				NtfyToken:        "tk_test_token",
+				NtfyTopicBase:    "test-",
+				NtfyRequestTopic: "ssh-2fa",
+				AuthTimeout:      5,
+				LogPath:          logPath,
+			}
+			data, err := json.Marshal(cfg)
+			if err != nil {
+				t.Fatalf("failed to marshal config: %v", err)
+			}
+			if err := os.WriteFile(cfgPath, data, 0o600); err != nil {
+				t.Fatalf("failed to write config: %v", err)
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			if tc.cancelCtx {
+				go func() {
+					<-sendReceived
+					time.Sleep(30 * time.Millisecond)
+					cancel()
+				}()
+			}
+
+			var stdout, stderr bytes.Buffer
+			env := func(k string) string {
+				switch k {
+				case "PAM_USER":
+					return "alice"
+				case "PAM_RHOST":
+					return "203.0.113.5"
+				case "PAM_TYPE":
+					return "auth"
+				default:
+					return ""
+				}
+			}
+
+			code := run(ctx, []string{"-c", cfgPath}, env, &stdout, &stderr)
+			if code != tc.wantExitCode {
+				t.Fatalf("expected exit code %d, got %d (stderr: %s)", tc.wantExitCode, code, stderr.String())
+			}
+
+			logData, err := os.ReadFile(logPath)
+			if err != nil {
+				t.Fatalf("failed to read log file: %v", err)
+			}
+			if !strings.Contains(string(logData), tc.wantLogEntry) {
+				t.Errorf("expected log to contain %q, got: %s", tc.wantLogEntry, string(logData))
+			}
+
+			mu.Lock()
+			gotTitle := finalTitle
+			mu.Unlock()
+			if gotTitle != tc.wantFinalTitle {
+				t.Errorf("expected final notification title %q, got %q", tc.wantFinalTitle, gotTitle)
+			}
+		})
+	}
+}
