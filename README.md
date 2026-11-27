@@ -46,6 +46,18 @@ go install github.com/ssarpv/authfy/cmd/authfy@latest
 sudo install -m 755 "$(go env GOPATH)/bin/authfy" /usr/local/bin/authfy
 ```
 
+### Via AUR
+
+```bash
+yay -S authfy
+```
+
+or
+
+```bash
+yay -S authfy-git
+```
+
 ## Configuration
 
 Create `/etc/authfy/authfy_config.json` or copy the [example](config.example.json). Mark it owned by `root:root` and permissions `0600`:
