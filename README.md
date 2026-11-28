@@ -78,6 +78,14 @@ sudo authfy --check
 sudo authfy -c /etc/authfy/authfy_config.json --check
 ```
 
+Send a test authentication notification for a user to verify ntfy connectivity, interactive actions, per-user overrides, and audit logging end-to-end before enabling PAM:
+
+```bash
+sudo authfy --test alice
+# or with a custom path:
+sudo authfy -c /etc/authfy/authfy_config.json --test alice
+```
+
 ### Configuration Reference
 
 | Field | Required | Default | Description |
@@ -91,6 +99,7 @@ sudo authfy -c /etc/authfy/authfy_config.json --check
 | `auth_timeout` | No | `30` | Seconds to wait for notification interaction before implicitly rejecting (must be `> 0`). |
 | `log_path` | No | `""` | Audit log file path. Leave empty to disable file logging. |
 | `whitelisted_ips` | No | `[]` | IP addresses or CIDR ranges allowed without a push prompt. |
+| `notification_priority` | No | `3` | Push notification priority (`1`–`5`, matching ntfy levels). |
 
 ## PAM Setup
 

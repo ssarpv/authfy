@@ -42,12 +42,14 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		cfgPath     string
 		showVersion bool
 		checkConfig bool
+		testUser    string
 	)
 	fs.StringVar(&cfgPath, "config", config.DefaultConfigPath, "path to configuration file")
 	fs.StringVar(&cfgPath, "c", config.DefaultConfigPath, "path to configuration file (shorthand)")
 	fs.BoolVar(&showVersion, "version", false, "print version information and exit")
 	fs.BoolVar(&showVersion, "v", false, "print version information and exit (shorthand)")
 	fs.BoolVar(&checkConfig, "check", false, "validate configuration file and exit")
+	fs.StringVar(&testUser, "test", "", "send a test authentication notification for the specified user")
 
 	if err := fs.Parse(args); err != nil {
 		return 1
@@ -58,18 +60,50 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		return 0
 	}
 
+	testMode := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "test" {
+			testMode = true
+		}
+	})
+
+	if testMode && checkConfig {
+		fmt.Fprintln(stderr, "authfy: --check and --test cannot be used together")
+		return 1
+	}
+
+	if testMode {
+		testUser = strings.TrimSpace(testUser)
+		if testUser == "" {
+			fmt.Fprintln(stderr, "authfy: --test requires a non-empty username")
+			return 1
+		}
+	}
+
 	hostname, err := os.Hostname()
 	if err != nil || strings.TrimSpace(hostname) == "" {
 		hostname = "unknown"
 	}
 
-	request := auth.Request{
-		User:       getenv("PAM_USER"),
-		RHost:      getenv("PAM_RHOST"),
-		PAMType:    getenv("PAM_TYPE"),
-		PAMService: getenv("PAM_SERVICE"),
-		RequestID:  uuid.New().String(),
-		Hostname:   hostname,
+	var request auth.Request
+	if testMode {
+		request = auth.Request{
+			User:       testUser,
+			RHost:      "test",
+			PAMType:    "auth",
+			PAMService: "authfy-test",
+			RequestID:  uuid.New().String(),
+			Hostname:   hostname,
+		}
+	} else {
+		request = auth.Request{
+			User:       getenv("PAM_USER"),
+			RHost:      getenv("PAM_RHOST"),
+			PAMType:    getenv("PAM_TYPE"),
+			PAMService: getenv("PAM_SERVICE"),
+			RequestID:  uuid.New().String(),
+			Hostname:   hostname,
+		}
 	}
 
 	cfg, err := config.Load(cfgPath, request.User)
@@ -88,7 +122,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		return 1
 	}
 
-	if cfg.IsWhitelisted(request.RHost) {
+	if !testMode && cfg.IsWhitelisted(request.RHost) {
 		auth.RecordWhitelist(&request, cfg, stderr)
 		return 0
 	}
@@ -98,10 +132,16 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	actionURL := ntfyClient.BuildTopicURL(responseTopic)
 	actionHeaders := ntfyClient.ActionHeaders()
 
+	title := "Authentication request"
+	if testMode {
+		title = "Test authentication request"
+	}
+
 	notification := ntfy.Notification{
-		Topic:   fmt.Sprintf("%s%s", cfg.NtfyTopicBase, cfg.NtfyRequestTopic),
-		Message: request.NotificationMessage(),
-		Title:   "Authentication request",
+		Topic:    fmt.Sprintf("%s%s", cfg.NtfyTopicBase, cfg.NtfyRequestTopic),
+		Message:  request.NotificationMessage(),
+		Title:    title,
+		Priority: cfg.NotificationPriority,
 		Actions: []ntfy.Action{
 			{
 				Action:  "http",
@@ -139,6 +179,11 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		return 1
 	}
 
+	if testMode {
+		fmt.Fprintf(stdout, "authfy: sent test notification for user %q to %s (waiting up to %ds for response)...\n",
+			request.User, ntfyClient.BuildTopicURL(notification.Topic), cfg.AuthTimeout)
+	}
+
 	response, err := sub.Wait()
 
 	// Use a fresh short-lived context for the final notification update so it still
@@ -155,12 +200,21 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	switch strings.TrimSpace(response) {
 	case "ACCEPT":
 		auth.RecordAccept(updateCtx, ntfyClient, &request, cfg, false, stderr)
+		if testMode {
+			fmt.Fprintln(stdout, "authfy: test authentication accepted")
+		}
 		return 0
 	case "REJECT":
 		auth.RecordReject(updateCtx, ntfyClient, &request, cfg, false, stderr)
+		if testMode {
+			fmt.Fprintln(stdout, "authfy: test authentication rejected")
+		}
 		return 1
 	default:
 		auth.RecordReject(updateCtx, ntfyClient, &request, cfg, true, stderr)
+		if testMode {
+			fmt.Fprintln(stdout, "authfy: test authentication timed out or received invalid response")
+		}
 		return 1
 	}
 }

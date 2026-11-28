@@ -167,13 +167,14 @@ func TestE2E(t *testing.T) {
 		cfgPath := filepath.Join(subDir, "authfy_config.json")
 
 		cfg := config.Config{
-			NtfyURL:          ntfyURL,
-			NtfyToken:        ntfyToken,
-			NtfyTopicBase:    "e2e-",
-			NtfyRequestTopic: "ssh-2fa",
-			AuthTimeout:      2,
-			LogPath:          logPath,
-			WhitelistedIPs:   []string{"127.0.0.1"},
+			NtfyURL:              ntfyURL,
+			NtfyToken:            ntfyToken,
+			NtfyTopicBase:        "e2e-",
+			NtfyRequestTopic:     "ssh-2fa",
+			AuthTimeout:          2,
+			LogPath:              logPath,
+			WhitelistedIPs:       []string{"127.0.0.1"},
+			NotificationPriority: 3,
 		}
 
 		data, err := json.Marshal(cfg)
@@ -304,12 +305,13 @@ func TestCLI_Behavior(t *testing.T) {
 	cfgPath := filepath.Join(tempDir, "authfy_config.json")
 
 	cfg := config.Config{
-		NtfyURL:          "https://ntfy.example.com",
-		NtfyTopicBase:    "test-",
-		NtfyRequestTopic: "ssh-2fa",
-		AuthTimeout:      5,
-		LogPath:          logPath,
-		WhitelistedIPs:   []string{"127.0.0.1"},
+		NtfyURL:              "https://ntfy.example.com",
+		NtfyTopicBase:        "test-",
+		NtfyRequestTopic:     "ssh-2fa",
+		AuthTimeout:          5,
+		LogPath:              logPath,
+		WhitelistedIPs:       []string{"127.0.0.1"},
+		NotificationPriority: 3,
 	}
 	data, err := json.Marshal(cfg)
 	if err != nil {
@@ -416,6 +418,28 @@ func TestCLI_Behavior(t *testing.T) {
 			t.Fatal("expected non-zero exit code when -c points to missing file despite AUTHFY_CONFIG")
 		}
 	})
+
+	t.Run("test flag rejects empty username", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := run(context.Background(), []string{"-c", cfgPath, "--test", "   "}, makeEnv(nil), &stdout, &stderr)
+		if code == 0 {
+			t.Fatal("expected non-zero exit code for empty --test username")
+		}
+		if !strings.Contains(stderr.String(), "--test requires a non-empty username") {
+			t.Errorf("unexpected stderr: %q", stderr.String())
+		}
+	})
+
+	t.Run("test and check flags cannot be combined", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		code := run(context.Background(), []string{"-c", cfgPath, "--check", "--test", "alice"}, makeEnv(nil), &stdout, &stderr)
+		if code == 0 {
+			t.Fatal("expected non-zero exit code when --check and --test are both set")
+		}
+		if !strings.Contains(stderr.String(), "--check and --test cannot be used together") {
+			t.Errorf("unexpected stderr: %q", stderr.String())
+		}
+	})
 }
 
 func TestRun_MockNtfyFlow(t *testing.T) {
@@ -459,10 +483,11 @@ func TestRun_MockNtfyFlow(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			var (
-				mu          sync.Mutex
-				sentMessage string
-				finalTitle  string
-				finalBody   string
+				mu           sync.Mutex
+				sentMessage  string
+				sentPriority int
+				finalTitle   string
+				finalBody    string
 			)
 			sendReceived := make(chan struct{}, 1)
 
@@ -493,6 +518,7 @@ func TestRun_MockNtfyFlow(t *testing.T) {
 					if err := json.NewDecoder(r.Body).Decode(&notif); err == nil {
 						mu.Lock()
 						sentMessage = notif.Message
+						sentPriority = notif.Priority
 						mu.Unlock()
 					}
 					w.WriteHeader(http.StatusOK)
@@ -517,12 +543,13 @@ func TestRun_MockNtfyFlow(t *testing.T) {
 			logPath := filepath.Join(tempDir, "auth.log")
 			cfgPath := filepath.Join(tempDir, "authfy_config.json")
 			cfg := config.Config{
-				NtfyURL:          server.URL,
-				NtfyToken:        "tk_test_token",
-				NtfyTopicBase:    "test-",
-				NtfyRequestTopic: "ssh-2fa",
-				AuthTimeout:      5,
-				LogPath:          logPath,
+				NtfyURL:              server.URL,
+				NtfyToken:            "tk_test_token",
+				NtfyTopicBase:        "test-",
+				NtfyRequestTopic:     "ssh-2fa",
+				AuthTimeout:          5,
+				LogPath:              logPath,
+				NotificationPriority: 4,
 			}
 			data, err := json.Marshal(cfg)
 			if err != nil {
@@ -574,17 +601,187 @@ func TestRun_MockNtfyFlow(t *testing.T) {
 
 			mu.Lock()
 			gotSentMessage := sentMessage
+			gotSentPriority := sentPriority
 			gotTitle := finalTitle
 			gotFinalBody := finalBody
 			mu.Unlock()
 			if gotSentMessage != wantNotificationMsg {
 				t.Errorf("expected sent notification message %q, got %q", wantNotificationMsg, gotSentMessage)
 			}
+			if gotSentPriority != 4 {
+				t.Errorf("expected sent notification priority 4, got %d", gotSentPriority)
+			}
 			if gotTitle != tc.wantFinalTitle {
 				t.Errorf("expected final notification title %q, got %q", tc.wantFinalTitle, gotTitle)
 			}
 			if gotFinalBody != wantNotificationMsg {
 				t.Errorf("expected final notification body %q, got %q", wantNotificationMsg, gotFinalBody)
+			}
+		})
+	}
+}
+
+func TestRun_TestFlagFlow(t *testing.T) {
+	hostname, err := os.Hostname()
+	if err != nil || strings.TrimSpace(hostname) == "" {
+		hostname = "unknown"
+	}
+	wantNotificationMsg := fmt.Sprintf("authfy-test login for alice@%s from IP test", hostname)
+
+	tests := []struct {
+		name           string
+		reply          string
+		wantExitCode   int
+		wantStdout     string
+		wantLogEntry   string
+		wantFinalTitle string
+	}{
+		{
+			name:           "accept",
+			reply:          "ACCEPT",
+			wantExitCode:   0,
+			wantStdout:     "test authentication accepted",
+			wantLogEntry:   "EXPLICIT_ACCEPT: " + wantNotificationMsg,
+			wantFinalTitle: "EXPLICIT_ACCEPT",
+		},
+		{
+			name:           "reject",
+			reply:          "REJECT",
+			wantExitCode:   1,
+			wantStdout:     "test authentication rejected",
+			wantLogEntry:   "EXPLICIT_REJECT: " + wantNotificationMsg,
+			wantFinalTitle: "EXPLICIT_REJECT",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				mu           sync.Mutex
+				sentNotif    ntfy.Notification
+				sentAuthHdr  string
+				finalTitle   string
+				finalBody    string
+			)
+			sendReceived := make(chan struct{}, 1)
+
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/json"):
+					flusher, ok := w.(http.Flusher)
+					if !ok {
+						t.Error("expected ResponseWriter to implement http.Flusher")
+						return
+					}
+					w.WriteHeader(http.StatusOK)
+					fmt.Fprintln(w, `{"event":"open"}`)
+					flusher.Flush()
+
+					select {
+					case <-sendReceived:
+						fmt.Fprintf(w, "{\"event\":\"message\",\"message\":%q}\n", tc.reply)
+						flusher.Flush()
+					case <-r.Context().Done():
+					}
+				case r.Method == http.MethodPost && r.URL.Path == "/":
+					var notif ntfy.Notification
+					if err := json.NewDecoder(r.Body).Decode(&notif); err == nil {
+						mu.Lock()
+						sentNotif = notif
+						sentAuthHdr = r.Header.Get("Authorization")
+						mu.Unlock()
+					}
+					w.WriteHeader(http.StatusOK)
+					select {
+					case sendReceived <- struct{}{}:
+					default:
+					}
+				case r.Method == http.MethodPost && r.URL.Path == "/alice-ssh-2fa":
+					body, _ := io.ReadAll(r.Body)
+					mu.Lock()
+					finalTitle = r.Header.Get("X-Title")
+					finalBody = string(body)
+					mu.Unlock()
+					w.WriteHeader(http.StatusOK)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+
+			tempDir := t.TempDir()
+			logPath := filepath.Join(tempDir, "auth.log")
+			cfgPath := filepath.Join(tempDir, "authfy_config.json")
+			rawCfg := fmt.Sprintf(`{
+				"ntfy_base_url": %q,
+				"ntfy_token": "tk_global",
+				"ntfy_base_topic": "global-",
+				"ntfy_request_topic": "ssh-2fa",
+				"auth_timeout": 5,
+				"log_path": %q,
+				"notification_priority": 3,
+				"users": [
+					{
+						"pam_user": "alice",
+						"ntfy_token": "tk_alice",
+						"ntfy_base_topic": "alice-",
+						"notification_priority": 5
+					}
+				]
+			}`, server.URL, logPath)
+			if err := os.WriteFile(cfgPath, []byte(rawCfg), 0o600); err != nil {
+				t.Fatalf("failed to write config: %v", err)
+			}
+
+			var stdout, stderr bytes.Buffer
+			// Empty env: --test should not require PAM_* environment variables.
+			code := run(context.Background(), []string{"-c", cfgPath, "--test", "alice"}, func(string) string { return "" }, &stdout, &stderr)
+			if code != tc.wantExitCode {
+				t.Fatalf("expected exit code %d, got %d (stderr: %s)", tc.wantExitCode, code, stderr.String())
+			}
+
+			if !strings.Contains(stdout.String(), "sent test notification for user \"alice\"") {
+				t.Errorf("expected sent confirmation in stdout, got: %q", stdout.String())
+			}
+			if !strings.Contains(stdout.String(), tc.wantStdout) {
+				t.Errorf("expected %q in stdout, got: %q", tc.wantStdout, stdout.String())
+			}
+
+			logData, err := os.ReadFile(logPath)
+			if err != nil {
+				t.Fatalf("failed to read log file: %v", err)
+			}
+			if !strings.Contains(string(logData), tc.wantLogEntry) {
+				t.Errorf("expected log to contain %q, got: %s", tc.wantLogEntry, string(logData))
+			}
+
+			mu.Lock()
+			gotNotif := sentNotif
+			gotAuthHdr := sentAuthHdr
+			gotTitle := finalTitle
+			gotFinalBody := finalBody
+			mu.Unlock()
+
+			if gotNotif.Title != "Test authentication request" {
+				t.Errorf("expected test notification title, got %q", gotNotif.Title)
+			}
+			if gotNotif.Topic != "alice-ssh-2fa" {
+				t.Errorf("expected per-user topic %q, got %q", "alice-ssh-2fa", gotNotif.Topic)
+			}
+			if gotNotif.Priority != 5 {
+				t.Errorf("expected per-user priority 5, got %d", gotNotif.Priority)
+			}
+			if gotAuthHdr != "Bearer tk_alice" {
+				t.Errorf("expected per-user bearer token, got %q", gotAuthHdr)
+			}
+			if gotNotif.Message != wantNotificationMsg {
+				t.Errorf("expected notification message %q, got %q", wantNotificationMsg, gotNotif.Message)
+			}
+			if gotTitle != tc.wantFinalTitle {
+				t.Errorf("expected final title %q, got %q", tc.wantFinalTitle, gotTitle)
+			}
+			if gotFinalBody != wantNotificationMsg {
+				t.Errorf("expected final body %q, got %q", wantNotificationMsg, gotFinalBody)
 			}
 		})
 	}
