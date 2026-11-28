@@ -6,11 +6,13 @@ package auth
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -18,6 +20,43 @@ import (
 	"github.com/ssarpv/authfy/internal/config"
 	"github.com/ssarpv/authfy/internal/ntfy"
 )
+
+type fakeSyslog struct {
+	infos    []string
+	warnings []string
+	errs     []string
+	failErr  error
+	closed   bool
+}
+
+func (f *fakeSyslog) Info(m string) error {
+	if f.failErr != nil {
+		return f.failErr
+	}
+	f.infos = append(f.infos, m)
+	return nil
+}
+
+func (f *fakeSyslog) Warning(m string) error {
+	if f.failErr != nil {
+		return f.failErr
+	}
+	f.warnings = append(f.warnings, m)
+	return nil
+}
+
+func (f *fakeSyslog) Err(m string) error {
+	if f.failErr != nil {
+		return f.failErr
+	}
+	f.errs = append(f.errs, m)
+	return nil
+}
+
+func (f *fakeSyslog) Close() error {
+	f.closed = true
+	return nil
+}
 
 func TestRequest_NotificationMessage(t *testing.T) {
 	tests := []struct {
@@ -185,7 +224,8 @@ func TestRecordDecisions(t *testing.T) {
 	}
 
 	var errBuf bytes.Buffer
-	RecordAccept(context.Background(), client, req, cfg, false, &errBuf)
+	sysLog := &fakeSyslog{}
+	RecordAccept(context.Background(), client, req, cfg, false, sysLog, &errBuf)
 	if errBuf.Len() != 0 {
 		t.Fatalf("unexpected warning output: %s", errBuf.String())
 	}
@@ -197,25 +237,97 @@ func TestRecordDecisions(t *testing.T) {
 		t.Errorf("unexpected update message: got %q, want %q", lastBody, wantMsg)
 	}
 
-	RecordReject(context.Background(), nil, req, cfg, true, &errBuf)
+	RecordReject(context.Background(), nil, req, cfg, true, sysLog, &errBuf)
 	if updateCalls.Load() != 1 {
 		t.Errorf("expected nil client to skip Update, got %d calls", updateCalls.Load())
 	}
 
-	RecordWhitelist(req, cfg, &errBuf)
+	RecordWhitelist(req, cfg, sysLog, &errBuf)
 
 	data, err := os.ReadFile(logPath)
 	if err != nil {
 		t.Fatalf("failed to read log file: %v", err)
 	}
 	content := string(data)
-	for _, want := range []string{
-		"EXPLICIT_ACCEPT: sshd login for alice@prod-1 from IP 203.0.113.10",
-		"IMPLICIT_REJECT: sshd login for alice@prod-1 from IP 203.0.113.10",
-		"WHITELIST_ACCEPT: sshd login for alice@prod-1 from IP 203.0.113.10",
-	} {
+	wantAccept := "EXPLICIT_ACCEPT: sshd login for alice@prod-1 from IP 203.0.113.10"
+	wantReject := "IMPLICIT_REJECT: sshd login for alice@prod-1 from IP 203.0.113.10"
+	wantWhitelist := "WHITELIST_ACCEPT: sshd login for alice@prod-1 from IP 203.0.113.10"
+
+	for _, want := range []string{wantAccept, wantReject, wantWhitelist} {
 		if !strings.Contains(content, want) {
 			t.Errorf("log missing %q:\n%s", want, content)
 		}
 	}
+
+	if !slices.Contains(sysLog.infos, wantAccept) {
+		t.Errorf("syslog infos missing %q: %v", wantAccept, sysLog.infos)
+	}
+	if !slices.Contains(sysLog.infos, wantWhitelist) {
+		t.Errorf("syslog infos missing %q: %v", wantWhitelist, sysLog.infos)
+	}
+	if !slices.Contains(sysLog.warnings, wantReject) {
+		t.Errorf("syslog warnings missing %q: %v", wantReject, sysLog.warnings)
+	}
+}
+
+func TestRecordDecisions_FileAndSyslogIndependent(t *testing.T) {
+	req := &Request{
+		User:       "alice",
+		RHost:      "203.0.113.10",
+		PAMService: "sshd",
+		Hostname:   "prod-1",
+	}
+
+	t.Run("unwritable file still writes to syslog", func(t *testing.T) {
+		cfg := &config.Config{LogPath: t.TempDir()}
+		sysLog := &fakeSyslog{}
+		var errBuf bytes.Buffer
+
+		RecordReject(context.Background(), nil, req, cfg, false, sysLog, &errBuf)
+
+		if !strings.Contains(errBuf.String(), "failed to write auth log") {
+			t.Errorf("expected file write warning on stderr, got %q", errBuf.String())
+		}
+		wantEntry := "EXPLICIT_REJECT: sshd login for alice@prod-1 from IP 203.0.113.10"
+		if !slices.Contains(sysLog.warnings, wantEntry) {
+			t.Errorf("expected audit entry in syslog warnings, got %v", sysLog.warnings)
+		}
+	})
+
+	t.Run("failing syslog still writes to file", func(t *testing.T) {
+		logPath := filepath.Join(t.TempDir(), "auth.log")
+		cfg := &config.Config{LogPath: logPath}
+		sysLog := &fakeSyslog{failErr: errors.New("syslog down")}
+		var errBuf bytes.Buffer
+
+		RecordWhitelist(req, cfg, sysLog, &errBuf)
+
+		if !strings.Contains(errBuf.String(), "failed to write syslog") {
+			t.Errorf("expected syslog warning on stderr, got %q", errBuf.String())
+		}
+		data, err := os.ReadFile(logPath)
+		if err != nil {
+			t.Fatalf("failed to read log file: %v", err)
+		}
+		wantEntry := "WHITELIST_ACCEPT: sshd login for alice@prod-1 from IP 203.0.113.10"
+		if !strings.Contains(string(data), wantEntry) {
+			t.Errorf("expected log file to contain %q, got %q", wantEntry, string(data))
+		}
+	})
+
+	t.Run("empty log_path still writes to syslog", func(t *testing.T) {
+		cfg := &config.Config{LogPath: ""}
+		sysLog := &fakeSyslog{}
+		var errBuf bytes.Buffer
+
+		RecordAccept(context.Background(), nil, req, cfg, false, sysLog, &errBuf)
+
+		if errBuf.Len() != 0 {
+			t.Errorf("unexpected stderr: %q", errBuf.String())
+		}
+		wantEntry := "EXPLICIT_ACCEPT: sshd login for alice@prod-1 from IP 203.0.113.10"
+		if !slices.Contains(sysLog.infos, wantEntry) {
+			t.Errorf("expected audit entry in syslog infos, got %v", sysLog.infos)
+		}
+	})
 }

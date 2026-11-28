@@ -9,7 +9,7 @@ When a user logs in and triggers PAM, `authfy` sends an interactive push notific
 - **Zero external Go dependencies** - built purely on the Go 1.27+ stdlib.
 - **Race-free approval flow** - subscribes to a single-use UUID response topic and waits for ntfy's `open` confirmation *before* dispatching the push notification to ensure no race conditions or unintentional authorizations occur.
 - **IP & CIDR whitelisting** - supports IPv4, IPv6, CIDR ranges, and dual-stack IPv4-mapped IPv6 addresses.
-- **Fail2ban-ready audit logging** - writes sanitized and injection-resistant log lines so rejected logins can automatically trigger Fail2ban bans without locking out approved logins if the log path becomes unwritable.
+- **Fail2ban-ready audit logging** - writes sanitized and injection-resistant log lines to both syslog (`systemd-journald` under identifier `authfy`) and an optional file log so rejected logins can automatically trigger Fail2ban bans without locking out approved logins if a log sink becomes unavailable.
 - **Graceful cancellation** - handles `SIGINT`/`SIGTERM` signals and updates pending notifications accordingly so long as a compatible ntfy server is in use.
 
 ## Requirements
@@ -98,6 +98,7 @@ sudo authfy -c /etc/authfy/authfy_config.json --test alice
 | `ntfy_request_topic` | Yes | — | Topic suffix where authentication notifications are published. |
 | `auth_timeout` | No | `30` | Seconds to wait for notification interaction before implicitly rejecting (must be `> 0`). |
 | `log_path` | No | `""` | Audit log file path. Leave empty to disable file logging. |
+| `syslog` | No | `true` | Write audit and error logs to syslog (`authpriv`, captured by `systemd-journald` under identifier `authfy`). |
 | `whitelisted_ips` | No | `[]` | IP addresses or CIDR ranges allowed without a push prompt. |
 | `notification_priority` | No | `3` | Push notification priority (`1`–`5`, matching ntfy levels). |
 

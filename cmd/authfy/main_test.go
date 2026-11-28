@@ -16,14 +16,69 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/ssarpv/authfy/internal/auth"
 	"github.com/ssarpv/authfy/internal/config"
 	"github.com/ssarpv/authfy/internal/ntfy"
 )
+
+type fakeSyslog struct {
+	mu       sync.Mutex
+	dials    int
+	infos    []string
+	warnings []string
+	errs     []string
+	closed   int
+}
+
+func (f *fakeSyslog) Info(m string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.infos = append(f.infos, m)
+	return nil
+}
+
+func (f *fakeSyslog) Warning(m string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.warnings = append(f.warnings, m)
+	return nil
+}
+
+func (f *fakeSyslog) Err(m string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.errs = append(f.errs, m)
+	return nil
+}
+
+func (f *fakeSyslog) Close() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.closed++
+	return nil
+}
+
+func stubSyslog(t *testing.T) *fakeSyslog {
+	t.Helper()
+	fake := &fakeSyslog{}
+	orig := dialSyslog
+	dialSyslog = func() (auth.SyslogWriter, error) {
+		fake.mu.Lock()
+		fake.dials++
+		fake.mu.Unlock()
+		return fake, nil
+	}
+	t.Cleanup(func() {
+		dialSyslog = orig
+	})
+	return fake
+}
 
 type notificationToInspect struct {
 	Event   string        `json:"event"`
@@ -310,6 +365,7 @@ func TestCLI_Behavior(t *testing.T) {
 		NtfyRequestTopic:     "ssh-2fa",
 		AuthTimeout:          5,
 		LogPath:              logPath,
+		Syslog:               true,
 		WhitelistedIPs:       []string{"127.0.0.1"},
 		NotificationPriority: 3,
 	}
@@ -348,14 +404,19 @@ func TestCLI_Behavior(t *testing.T) {
 	})
 
 	t.Run("check invalid config fails", func(t *testing.T) {
+		sl := stubSyslog(t)
 		var stdout, stderr bytes.Buffer
 		code := run(context.Background(), []string{"-c", filepath.Join(tempDir, "missing.json"), "--check"}, makeEnv(nil), &stdout, &stderr)
 		if code == 0 {
 			t.Fatal("expected non-zero exit code for missing config")
 		}
+		if sl.dials != 0 {
+			t.Errorf("expected --check not to dial syslog, got %d dials", sl.dials)
+		}
 	})
 
 	t.Run("check invalid users config fails", func(t *testing.T) {
+		sl := stubSyslog(t)
 		badUsersPath := filepath.Join(tempDir, "bad_users.json")
 		raw := `{"ntfy_base_url":"https://ntfy.example.com","ntfy_request_topic":"ssh-2fa","users":[{"pam_user":"alice"},{"pam_user":"alice"}]}`
 		if err := os.WriteFile(badUsersPath, []byte(raw), 0o600); err != nil {
@@ -366,18 +427,29 @@ func TestCLI_Behavior(t *testing.T) {
 		if code == 0 {
 			t.Fatal("expected non-zero exit code for duplicate pam_user")
 		}
+		if sl.dials != 0 {
+			t.Errorf("expected --check not to dial syslog, got %d dials", sl.dials)
+		}
 	})
 
 	t.Run("long --config flag whitelisted", func(t *testing.T) {
+		sl := stubSyslog(t)
 		var stdout, stderr bytes.Buffer
 		env := makeEnv(map[string]string{"PAM_USER": "alice", "PAM_RHOST": "127.0.0.1", "PAM_TYPE": "auth"})
 		code := run(context.Background(), []string{"--config", cfgPath}, env, &stdout, &stderr)
 		if code != 0 {
 			t.Fatalf("expected exit code 0, got %d (stderr: %s)", code, stderr.String())
 		}
+		if len(sl.infos) != 1 || !strings.Contains(sl.infos[0], "WHITELIST_ACCEPT:") {
+			t.Errorf("expected WHITELIST_ACCEPT in syslog infos, got %v", sl.infos)
+		}
+		if sl.closed != 1 {
+			t.Errorf("expected syslog to be closed once, got %d", sl.closed)
+		}
 	})
 
 	t.Run("short -c flag whitelisted", func(t *testing.T) {
+		stubSyslog(t)
 		var stdout, stderr bytes.Buffer
 		env := makeEnv(map[string]string{"PAM_USER": "alice", "PAM_RHOST": "127.0.0.1", "PAM_TYPE": "auth"})
 		code := run(context.Background(), []string{"-c", cfgPath}, env, &stdout, &stderr)
@@ -386,16 +458,39 @@ func TestCLI_Behavior(t *testing.T) {
 		}
 	})
 
+	t.Run("syslog disabled skips dialing syslog", func(t *testing.T) {
+		sl := stubSyslog(t)
+		noSyslogPath := filepath.Join(tempDir, "no_syslog.json")
+		raw := `{"ntfy_base_url":"https://ntfy.example.com","ntfy_request_topic":"ssh-2fa","syslog":false,"whitelisted_ips":["127.0.0.1"]}`
+		if err := os.WriteFile(noSyslogPath, []byte(raw), 0o600); err != nil {
+			t.Fatalf("failed to write config: %v", err)
+		}
+		var stdout, stderr bytes.Buffer
+		env := makeEnv(map[string]string{"PAM_USER": "alice", "PAM_RHOST": "127.0.0.1", "PAM_TYPE": "auth"})
+		code := run(context.Background(), []string{"-c", noSyslogPath}, env, &stdout, &stderr)
+		if code != 0 {
+			t.Fatalf("expected exit code 0, got %d (stderr: %s)", code, stderr.String())
+		}
+		if sl.dials != 0 {
+			t.Errorf("expected 0 syslog dials when syslog=false, got %d", sl.dials)
+		}
+	})
+
 	t.Run("empty PAM_TYPE fails closed", func(t *testing.T) {
+		sl := stubSyslog(t)
 		var stdout, stderr bytes.Buffer
 		env := makeEnv(map[string]string{"PAM_USER": "alice", "PAM_RHOST": "127.0.0.1", "PAM_TYPE": ""})
 		code := run(context.Background(), []string{"-c", cfgPath}, env, &stdout, &stderr)
 		if code == 0 {
 			t.Fatal("expected non-zero exit code for empty PAM_TYPE, got 0")
 		}
+		if len(sl.errs) != 1 || !strings.Contains(sl.errs[0], "unsupported PAM_TYPE") {
+			t.Errorf("expected unsupported PAM_TYPE in syslog errs, got %v", sl.errs)
+		}
 	})
 
 	t.Run("non-auth PAM_TYPE fails closed", func(t *testing.T) {
+		stubSyslog(t)
 		var stdout, stderr bytes.Buffer
 		env := makeEnv(map[string]string{"PAM_USER": "alice", "PAM_RHOST": "127.0.0.1", "PAM_TYPE": "account"})
 		code := run(context.Background(), []string{"-c", cfgPath}, env, &stdout, &stderr)
@@ -405,6 +500,7 @@ func TestCLI_Behavior(t *testing.T) {
 	})
 
 	t.Run("AUTHFY_CONFIG env var is ignored", func(t *testing.T) {
+		sl := stubSyslog(t)
 		var stdout, stderr bytes.Buffer
 		missingCfg := filepath.Join(tempDir, "missing.json")
 		env := makeEnv(map[string]string{
@@ -416,6 +512,9 @@ func TestCLI_Behavior(t *testing.T) {
 		code := run(context.Background(), []string{"-c", missingCfg}, env, &stdout, &stderr)
 		if code == 0 {
 			t.Fatal("expected non-zero exit code when -c points to missing file despite AUTHFY_CONFIG")
+		}
+		if len(sl.errs) != 1 || !strings.Contains(sl.errs[0], "failed to load config") {
+			t.Errorf("expected config load error in syslog errs, got %v", sl.errs)
 		}
 	})
 
@@ -482,6 +581,7 @@ func TestRun_MockNtfyFlow(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			sl := stubSyslog(t)
 			var (
 				mu           sync.Mutex
 				sentMessage  string
@@ -549,6 +649,7 @@ func TestRun_MockNtfyFlow(t *testing.T) {
 				NtfyRequestTopic:     "ssh-2fa",
 				AuthTimeout:          5,
 				LogPath:              logPath,
+				Syslog:               true,
 				NotificationPriority: 4,
 			}
 			data, err := json.Marshal(cfg)
@@ -597,6 +698,15 @@ func TestRun_MockNtfyFlow(t *testing.T) {
 			}
 			if !strings.Contains(string(logData), tc.wantLogEntry) {
 				t.Errorf("expected log to contain %q, got: %s", tc.wantLogEntry, string(logData))
+			}
+			if tc.wantExitCode == 0 {
+				if !slices.Contains(sl.infos, tc.wantLogEntry) {
+					t.Errorf("expected syslog infos to contain %q, got: %v", tc.wantLogEntry, sl.infos)
+				}
+			} else {
+				if !slices.Contains(sl.warnings, tc.wantLogEntry) {
+					t.Errorf("expected syslog warnings to contain %q, got: %v", tc.wantLogEntry, sl.warnings)
+				}
 			}
 
 			mu.Lock()
@@ -656,6 +766,7 @@ func TestRun_TestFlagFlow(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			sl := stubSyslog(t)
 			var (
 				mu           sync.Mutex
 				sentNotif    ntfy.Notification
@@ -753,6 +864,15 @@ func TestRun_TestFlagFlow(t *testing.T) {
 			}
 			if !strings.Contains(string(logData), tc.wantLogEntry) {
 				t.Errorf("expected log to contain %q, got: %s", tc.wantLogEntry, string(logData))
+			}
+			if tc.wantExitCode == 0 {
+				if !slices.Contains(sl.infos, tc.wantLogEntry) {
+					t.Errorf("expected syslog infos to contain %q, got: %v", tc.wantLogEntry, sl.infos)
+				}
+			} else {
+				if !slices.Contains(sl.warnings, tc.wantLogEntry) {
+					t.Errorf("expected syslog warnings to contain %q, got: %v", tc.wantLogEntry, sl.warnings)
+				}
 			}
 
 			mu.Lock()

@@ -65,6 +65,50 @@ func TestLoad_ValidFile(t *testing.T) {
 	if cfg.NotificationPriority != 3 {
 		t.Errorf("expected default NotificationPriority to be 3, got %d", cfg.NotificationPriority)
 	}
+	if !cfg.Syslog {
+		t.Errorf("expected default Syslog to be true, got false")
+	}
+}
+
+func TestLoad_SyslogOption(t *testing.T) {
+	tests := []struct {
+		name    string
+		rawJSON string
+		want    bool
+	}{
+		{
+			name:    "omitted defaults to true",
+			rawJSON: `{"ntfy_base_url":"https://ntfy.example.com","ntfy_request_topic":"ssh-2fa"}`,
+			want:    true,
+		},
+		{
+			name:    "explicitly enabled",
+			rawJSON: `{"ntfy_base_url":"https://ntfy.example.com","ntfy_request_topic":"ssh-2fa","syslog":true}`,
+			want:    true,
+		},
+		{
+			name:    "explicitly disabled",
+			rawJSON: `{"ntfy_base_url":"https://ntfy.example.com","ntfy_request_topic":"ssh-2fa","syslog":false}`,
+			want:    false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cfgPath := filepath.Join(t.TempDir(), "authfy_config.json")
+			if err := os.WriteFile(cfgPath, []byte(tc.rawJSON), 0o600); err != nil {
+				t.Fatalf("failed to write temp config: %v", err)
+			}
+
+			cfg, err := Load(cfgPath, "")
+			if err != nil {
+				t.Fatalf("expected no error, got: %v", err)
+			}
+			if cfg.Syslog != tc.want {
+				t.Errorf("cfg.Syslog = %v; want %v", cfg.Syslog, tc.want)
+			}
+		})
+	}
 }
 
 func TestLoad_MissingFile(t *testing.T) {

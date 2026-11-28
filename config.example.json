@@ -7,6 +7,7 @@
   "ntfy_request_topic": "ssh-2fa",
   "auth_timeout": 30,
   "log_path": "/var/log/authfy/auth.log",
+  "syslog": true,
   "whitelisted_ips": [
     "127.0.0.1",
     "::1",

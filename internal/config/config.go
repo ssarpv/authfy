@@ -30,6 +30,7 @@ type Config struct {
 	NtfyRequestTopic     string   `json:"ntfy_request_topic"`
 	AuthTimeout          int      `json:"auth_timeout"`
 	LogPath              string   `json:"log_path"`
+	Syslog               bool     `json:"syslog"`
 	WhitelistedIPs       []string `json:"whitelisted_ips"`
 	NotificationPriority int      `json:"notification_priority"`
 }
@@ -86,6 +87,7 @@ func Load(cfgPath string, user string) (*Config, error) {
 		Config: Config{
 			AuthTimeout:          30,
 			NotificationPriority: 3,
+			Syslog:               true,
 		},
 	}
 

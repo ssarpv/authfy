@@ -22,10 +22,19 @@ import (
 )
 
 var (
-	version = "dev"
-	commit  = "none"
-	date    = "unknown"
+	version    = "dev"
+	commit     = "none"
+	date       = "unknown"
+	dialSyslog = auth.DialSyslog
 )
+
+func logError(sysLog auth.SyslogWriter, stderr io.Writer, format string, args ...any) {
+	msg := fmt.Sprintf(format, args...)
+	fmt.Fprintf(stderr, "authfy: %s\n", msg)
+	if sysLog != nil {
+		_ = sysLog.Err(msg)
+	}
+}
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -108,7 +117,14 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 
 	cfg, err := config.Load(cfgPath, request.User)
 	if err != nil {
-		fmt.Fprintf(stderr, "authfy: failed to load config: %v\n", err)
+		var sysLog auth.SyslogWriter
+		if !checkConfig {
+			if sl, slErr := dialSyslog(); slErr == nil {
+				sysLog = sl
+				defer sysLog.Close()
+			}
+		}
+		logError(sysLog, stderr, "failed to load config: %v", err)
 		return 1
 	}
 
@@ -117,13 +133,24 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		return 0
 	}
 
+	var sysLog auth.SyslogWriter
+	if cfg.Syslog {
+		sl, slErr := dialSyslog()
+		if slErr != nil {
+			fmt.Fprintf(stderr, "authfy: failed to connect to syslog: %v\n", slErr)
+		} else {
+			sysLog = sl
+			defer sysLog.Close()
+		}
+	}
+
 	if request.PAMType != "auth" {
-		fmt.Fprintf(stderr, "authfy: unsupported PAM_TYPE %q\n", request.PAMType)
+		logError(sysLog, stderr, "unsupported PAM_TYPE %q", request.PAMType)
 		return 1
 	}
 
 	if !testMode && cfg.IsWhitelisted(request.RHost) {
-		auth.RecordWhitelist(&request, cfg, stderr)
+		auth.RecordWhitelist(&request, cfg, sysLog, stderr)
 		return 0
 	}
 
@@ -167,15 +194,15 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 
 	sub, err := ntfyClient.Subscribe(ctx, request.RequestID)
 	if err != nil {
-		fmt.Fprintf(stderr, "authfy: failed to subscribe to response topic: %v\n", err)
-		auth.RecordReject(context.Background(), nil, &request, cfg, true, stderr)
+		logError(sysLog, stderr, "failed to subscribe to response topic: %v", err)
+		auth.RecordReject(context.Background(), nil, &request, cfg, true, sysLog, stderr)
 		return 1
 	}
 	defer sub.Close()
 
 	if err := ntfyClient.Send(ctx, notification); err != nil {
-		fmt.Fprintf(stderr, "authfy: failed to send notification: %v\n", err)
-		auth.RecordReject(context.Background(), nil, &request, cfg, true, stderr)
+		logError(sysLog, stderr, "failed to send notification: %v", err)
+		auth.RecordReject(context.Background(), nil, &request, cfg, true, sysLog, stderr)
 		return 1
 	}
 
@@ -192,26 +219,26 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	defer cancelUpdate()
 
 	if err != nil {
-		fmt.Fprintf(stderr, "authfy: failed waiting for response: %v\n", err)
-		auth.RecordReject(updateCtx, ntfyClient, &request, cfg, true, stderr)
+		logError(sysLog, stderr, "failed waiting for response: %v", err)
+		auth.RecordReject(updateCtx, ntfyClient, &request, cfg, true, sysLog, stderr)
 		return 1
 	}
 
 	switch strings.TrimSpace(response) {
 	case "ACCEPT":
-		auth.RecordAccept(updateCtx, ntfyClient, &request, cfg, false, stderr)
+		auth.RecordAccept(updateCtx, ntfyClient, &request, cfg, false, sysLog, stderr)
 		if testMode {
 			fmt.Fprintln(stdout, "authfy: test authentication accepted")
 		}
 		return 0
 	case "REJECT":
-		auth.RecordReject(updateCtx, ntfyClient, &request, cfg, false, stderr)
+		auth.RecordReject(updateCtx, ntfyClient, &request, cfg, false, sysLog, stderr)
 		if testMode {
 			fmt.Fprintln(stdout, "authfy: test authentication rejected")
 		}
 		return 1
 	default:
-		auth.RecordReject(updateCtx, ntfyClient, &request, cfg, true, stderr)
+		auth.RecordReject(updateCtx, ntfyClient, &request, cfg, true, sysLog, stderr)
 		if testMode {
 			fmt.Fprintln(stdout, "authfy: test authentication timed out or received invalid response")
 		}
