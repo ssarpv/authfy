@@ -30,7 +30,7 @@ func TestLoad_ValidFile(t *testing.T) {
 		t.Fatalf("failed to write temp config: %v", err)
 	}
 
-	cfg, err := Load(cfgPath)
+	cfg, err := Load(cfgPath, "")
 	if err != nil {
 		t.Fatalf("expected no error, got: %v", err)
 	}
@@ -65,7 +65,7 @@ func TestLoad_ValidFile(t *testing.T) {
 }
 
 func TestLoad_MissingFile(t *testing.T) {
-	_, err := Load(filepath.Join(t.TempDir(), "missingFile.json"))
+	_, err := Load(filepath.Join(t.TempDir(), "missingFile.json"), "")
 	if err == nil {
 		t.Fatal("expected error for missing config, got nil")
 	}
@@ -79,7 +79,7 @@ func TestLoad_MalformedJSON(t *testing.T) {
 		t.Fatalf("failed to write malformed config: %v", err)
 	}
 
-	_, err := Load(cfgPath)
+	_, err := Load(cfgPath, "")
 	if err == nil {
 		t.Fatal("expected JSON decoding error, got nil")
 	}
@@ -107,7 +107,7 @@ func TestLoad_Permissions(t *testing.T) {
 				t.Fatalf("failed to chmod temp config: %v", err)
 			}
 
-			_, err := Load(cfgPath)
+			_, err := Load(cfgPath, "")
 			if tc.wantErr && err == nil {
 				t.Errorf("expected error for permissions %04o, got nil", tc.perm)
 			}
@@ -159,6 +159,21 @@ func TestLoad_Validation(t *testing.T) {
 			rawJSON: `{"ntfy_base_url":"https://ntfy.example.com","ntfy_request_topic":"ssh-2fa","whitelisted_ips":["not-an-ip"]}`,
 			wantErr: true,
 		},
+		{
+			name:    "user entry missing pam_user",
+			rawJSON: `{"ntfy_base_url":"https://ntfy.example.com","ntfy_request_topic":"ssh-2fa","users":[{"ntfy_token":"tk_bob"}]}`,
+			wantErr: true,
+		},
+		{
+			name:    "duplicate pam_user entries",
+			rawJSON: `{"ntfy_base_url":"https://ntfy.example.com","ntfy_request_topic":"ssh-2fa","users":[{"pam_user":"bob","ntfy_token":"tk_1"},{"pam_user":"bob","ntfy_token":"tk_2"}]}`,
+			wantErr: true,
+		},
+		{
+			name:    "user entry whitespace-only ntfy_request_topic",
+			rawJSON: `{"ntfy_base_url":"https://ntfy.example.com","ntfy_request_topic":"ssh-2fa","users":[{"pam_user":"bob","ntfy_request_topic":"   "}]}`,
+			wantErr: true,
+		},
 	}
 
 	for _, tc := range tests {
@@ -168,7 +183,7 @@ func TestLoad_Validation(t *testing.T) {
 				t.Fatalf("failed to write temp config: %v", err)
 			}
 
-			cfg, err := Load(cfgPath)
+			cfg, err := Load(cfgPath, "")
 			if tc.wantErr && err == nil {
 				t.Fatalf("expected validation error, got nil")
 			}
@@ -182,6 +197,100 @@ func TestLoad_Validation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLoad_PerUserOverrides(t *testing.T) {
+	rawJSON := `{
+		"ntfy_base_url": "https://ntfy.example.com",
+		"ntfy_token": "tk_global",
+		"ntfy_username": "global_user",
+		"ntfy_password": "global_password",
+		"ntfy_base_topic": "global-",
+		"ntfy_request_topic": "ssh-2fa",
+		"users": [
+			{
+				"pam_user": "alice",
+				"ntfy_token": "tk_alice",
+				"ntfy_base_topic": "alice-",
+				"ntfy_request_topic": "alice-2fa"
+			},
+			{
+				"pam_user": "bob",
+				"ntfy_username": "bob_user",
+				"ntfy_password": "bob_password"
+			},
+			{
+				"pam_user": "carol",
+				"ntfy_request_topic": "carol-2fa"
+			}
+		]
+	}`
+
+	cfgPath := filepath.Join(t.TempDir(), "authfy_config.json")
+	if err := os.WriteFile(cfgPath, []byte(rawJSON), 0o600); err != nil {
+		t.Fatalf("failed to write temp config: %v", err)
+	}
+
+	t.Run("matching user with token overrides token and topics and clears basic auth", func(t *testing.T) {
+		cfg, err := Load(cfgPath, "alice")
+		if err != nil {
+			t.Fatalf("expected no error, got: %v", err)
+		}
+		if cfg.NtfyToken != "tk_alice" {
+			t.Errorf("expected NtfyToken tk_alice, got %q", cfg.NtfyToken)
+		}
+		if cfg.NtfyUsername != "" || cfg.NtfyPassword != "" {
+			t.Errorf("expected basic auth cleared, got user=%q pass=%q", cfg.NtfyUsername, cfg.NtfyPassword)
+		}
+		if cfg.NtfyTopicBase != "alice-" {
+			t.Errorf("expected NtfyTopicBase alice-, got %q", cfg.NtfyTopicBase)
+		}
+		if cfg.NtfyRequestTopic != "alice-2fa" {
+			t.Errorf("expected NtfyRequestTopic alice-2fa, got %q", cfg.NtfyRequestTopic)
+		}
+	})
+
+	t.Run("matching user with basic auth clears global token and inherits topics", func(t *testing.T) {
+		cfg, err := Load(cfgPath, "bob")
+		if err != nil {
+			t.Fatalf("expected no error, got: %v", err)
+		}
+		if cfg.NtfyToken != "" {
+			t.Errorf("expected NtfyToken cleared, got %q", cfg.NtfyToken)
+		}
+		if cfg.NtfyUsername != "bob_user" || cfg.NtfyPassword != "bob_password" {
+			t.Errorf("expected bob basic auth, got user=%q pass=%q", cfg.NtfyUsername, cfg.NtfyPassword)
+		}
+		if cfg.NtfyTopicBase != "global-" || cfg.NtfyRequestTopic != "ssh-2fa" {
+			t.Errorf("expected global topics inherited, got base=%q req=%q", cfg.NtfyTopicBase, cfg.NtfyRequestTopic)
+		}
+	})
+
+	t.Run("partial override inherits global credentials and topic base", func(t *testing.T) {
+		cfg, err := Load(cfgPath, "carol")
+		if err != nil {
+			t.Fatalf("expected no error, got: %v", err)
+		}
+		if cfg.NtfyToken != "tk_global" {
+			t.Errorf("expected global token inherited, got %q", cfg.NtfyToken)
+		}
+		if cfg.NtfyTopicBase != "global-" {
+			t.Errorf("expected global topic base inherited, got %q", cfg.NtfyTopicBase)
+		}
+		if cfg.NtfyRequestTopic != "carol-2fa" {
+			t.Errorf("expected NtfyRequestTopic carol-2fa, got %q", cfg.NtfyRequestTopic)
+		}
+	})
+
+	t.Run("unmatched user uses global defaults", func(t *testing.T) {
+		cfg, err := Load(cfgPath, "dave")
+		if err != nil {
+			t.Fatalf("expected no error, got: %v", err)
+		}
+		if cfg.NtfyToken != "tk_global" || cfg.NtfyTopicBase != "global-" || cfg.NtfyRequestTopic != "ssh-2fa" {
+			t.Errorf("expected global defaults, got token=%q base=%q req=%q", cfg.NtfyToken, cfg.NtfyTopicBase, cfg.NtfyRequestTopic)
+		}
+	})
 }
 
 func TestIsWhitelisted(t *testing.T) {

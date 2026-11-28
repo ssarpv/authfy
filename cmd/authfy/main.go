@@ -58,7 +58,14 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		return 0
 	}
 
-	cfg, err := config.Load(cfgPath)
+	request := auth.Request{
+		User:      getenv("PAM_USER"),
+		RHost:     getenv("PAM_RHOST"),
+		PAMType:   getenv("PAM_TYPE"),
+		RequestID: uuid.New().String(),
+	}
+
+	cfg, err := config.Load(cfgPath, request.User)
 	if err != nil {
 		fmt.Fprintf(stderr, "authfy: failed to load config: %v\n", err)
 		return 1
@@ -67,13 +74,6 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	if checkConfig {
 		fmt.Fprintln(stdout, "config OK")
 		return 0
-	}
-
-	request := auth.Request{
-		User:      getenv("PAM_USER"),
-		RHost:     getenv("PAM_RHOST"),
-		PAMType:   getenv("PAM_TYPE"),
-		RequestID: uuid.New().String(),
 	}
 
 	if request.PAMType != "auth" {

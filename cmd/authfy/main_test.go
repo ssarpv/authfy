@@ -342,6 +342,19 @@ func TestCLI_Behavior(t *testing.T) {
 		}
 	})
 
+	t.Run("check invalid users config fails", func(t *testing.T) {
+		badUsersPath := filepath.Join(tempDir, "bad_users.json")
+		raw := `{"ntfy_base_url":"https://ntfy.example.com","ntfy_request_topic":"ssh-2fa","users":[{"pam_user":"alice"},{"pam_user":"alice"}]}`
+		if err := os.WriteFile(badUsersPath, []byte(raw), 0o600); err != nil {
+			t.Fatalf("failed to write config: %v", err)
+		}
+		var stdout, stderr bytes.Buffer
+		code := run(context.Background(), []string{"-c", badUsersPath, "--check"}, makeEnv(nil), &stdout, &stderr)
+		if code == 0 {
+			t.Fatal("expected non-zero exit code for duplicate pam_user")
+		}
+	})
+
 	t.Run("long --config flag whitelisted", func(t *testing.T) {
 		var stdout, stderr bytes.Buffer
 		env := makeEnv(map[string]string{"PAM_USER": "alice", "PAM_RHOST": "127.0.0.1", "PAM_TYPE": "auth"})
