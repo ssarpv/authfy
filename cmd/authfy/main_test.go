@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -768,11 +769,11 @@ func TestRun_TestFlagFlow(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			sl := stubSyslog(t)
 			var (
-				mu           sync.Mutex
-				sentNotif    ntfy.Notification
-				sentAuthHdr  string
-				finalTitle   string
-				finalBody    string
+				mu          sync.Mutex
+				sentNotif   ntfy.Notification
+				sentAuthHdr string
+				finalTitle  string
+				finalBody   string
 			)
 			sendReceived := make(chan struct{}, 1)
 
@@ -902,6 +903,117 @@ func TestRun_TestFlagFlow(t *testing.T) {
 			}
 			if gotFinalBody != wantNotificationMsg {
 				t.Errorf("expected final body %q, got %q", wantNotificationMsg, gotFinalBody)
+			}
+		})
+	}
+}
+
+func TestResolveBuildInfo(t *testing.T) {
+	tests := []struct {
+		name      string
+		ver       string
+		rev       string
+		built     string
+		info      *debug.BuildInfo
+		wantVer   string
+		wantRev   string
+		wantBuilt string
+	}{
+		{
+			name:      "nil build info keeps defaults",
+			ver:       "dev",
+			rev:       "none",
+			built:     "unknown",
+			info:      nil,
+			wantVer:   "dev",
+			wantRev:   "none",
+			wantBuilt: "unknown",
+		},
+		{
+			name:  "ldflags take precedence over build info",
+			ver:   "v1.2.3",
+			rev:   "abc1234",
+			built: "2026-11-28T00:00:00Z",
+			info: &debug.BuildInfo{
+				Main: debug.Module{Version: "v9.9.9"},
+				Settings: []debug.BuildSetting{
+					{Key: "vcs.revision", Value: "deadbeefcafebabe"},
+					{Key: "vcs.time", Value: "2026-01-01T00:00:00Z"},
+					{Key: "vcs.modified", Value: "true"},
+				},
+			},
+			wantVer:   "v1.2.3",
+			wantRev:   "abc1234",
+			wantBuilt: "2026-11-28T00:00:00Z",
+		},
+		{
+			name:  "go install populates module version",
+			ver:   "dev",
+			rev:   "none",
+			built: "unknown",
+			info: &debug.BuildInfo{
+				Main: debug.Module{Version: "v1.4.0"},
+			},
+			wantVer:   "v1.4.0",
+			wantRev:   "none",
+			wantBuilt: "unknown",
+		},
+		{
+			name:  "local git build populates vcs revision and time",
+			ver:   "dev",
+			rev:   "none",
+			built: "unknown",
+			info: &debug.BuildInfo{
+				Main: debug.Module{Version: "(devel)"},
+				Settings: []debug.BuildSetting{
+					{Key: "vcs.revision", Value: "1234567890abcdef"},
+					{Key: "vcs.time", Value: "2026-11-28T12:34:56Z"},
+					{Key: "vcs.modified", Value: "false"},
+				},
+			},
+			wantVer:   "dev",
+			wantRev:   "1234567",
+			wantBuilt: "2026-11-28T12:34:56Z",
+		},
+		{
+			name:  "dirty git working tree appends dirty suffix",
+			ver:   "dev",
+			rev:   "none",
+			built: "unknown",
+			info: &debug.BuildInfo{
+				Main: debug.Module{Version: "(devel)"},
+				Settings: []debug.BuildSetting{
+					{Key: "vcs.revision", Value: "abcdef1234567890"},
+					{Key: "vcs.time", Value: "2026-11-28T12:34:56Z"},
+					{Key: "vcs.modified", Value: "true"},
+				},
+			},
+			wantVer:   "dev",
+			wantRev:   "abcdef1-dirty",
+			wantBuilt: "2026-11-28T12:34:56Z",
+		},
+		{
+			name:  "short vcs revision is not truncated",
+			ver:   "dev",
+			rev:   "none",
+			built: "unknown",
+			info: &debug.BuildInfo{
+				Settings: []debug.BuildSetting{
+					{Key: "vcs.revision", Value: "abc12"},
+				},
+			},
+			wantVer:   "dev",
+			wantRev:   "abc12",
+			wantBuilt: "unknown",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gotVer, gotRev, gotBuilt := resolveBuildInfo(tc.ver, tc.rev, tc.built, tc.info)
+			if gotVer != tc.wantVer || gotRev != tc.wantRev || gotBuilt != tc.wantBuilt {
+				t.Errorf("resolveBuildInfo() = (%q, %q, %q), want (%q, %q, %q)",
+					gotVer, gotRev, gotBuilt, tc.wantVer, tc.wantRev, tc.wantBuilt)
 			}
 		})
 	}

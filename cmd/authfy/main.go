@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
@@ -27,6 +28,40 @@ var (
 	date       = "unknown"
 	dialSyslog = auth.DialSyslog
 )
+
+func resolveBuildInfo(ver, rev, built string, info *debug.BuildInfo) (string, string, string) {
+	if info == nil {
+		return ver, rev, built
+	}
+	if ver == "dev" && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		ver = info.Main.Version
+	}
+	var vcsRev, vcsTime string
+	var vcsModified bool
+	for _, s := range info.Settings {
+		switch s.Key {
+		case "vcs.revision":
+			vcsRev = s.Value
+		case "vcs.time":
+			vcsTime = s.Value
+		case "vcs.modified":
+			vcsModified = s.Value == "true"
+		}
+	}
+	if rev == "none" && vcsRev != "" {
+		if len(vcsRev) > 7 {
+			vcsRev = vcsRev[:7]
+		}
+		if vcsModified {
+			vcsRev += "-dirty"
+		}
+		rev = vcsRev
+	}
+	if built == "unknown" && vcsTime != "" {
+		built = vcsTime
+	}
+	return ver, rev, built
+}
 
 func logError(sysLog auth.SyslogWriter, stderr io.Writer, format string, args ...any) {
 	msg := fmt.Sprintf(format, args...)
@@ -65,7 +100,9 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 	}
 
 	if showVersion {
-		fmt.Fprintf(stdout, "authfy %s (commit %s, built %s)\nLicense GPLv3+: GNU GPL version 3 or later <https://gnu.org/licenses/gpl.html>\n", version, commit, date)
+		info, _ := debug.ReadBuildInfo()
+		v, c, d := resolveBuildInfo(version, commit, date, info)
+		fmt.Fprintf(stdout, "authfy %s (commit %s, built %s)\nLicense GPLv3+: GNU GPL version 3 or later <https://gnu.org/licenses/gpl.html>\n", v, c, d)
 		return 0
 	}
 
