@@ -332,3 +332,41 @@ func TestIsWhitelisted(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckOwnership(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "authfy_config.json")
+	if err := os.WriteFile(cfgPath, []byte(`{}`), 0o600); err != nil {
+		t.Fatalf("failed to write temp config: %v", err)
+	}
+	info, err := os.Stat(cfgPath)
+	if err != nil {
+		t.Fatalf("failed to stat temp config: %v", err)
+	}
+
+	uid := uint32(os.Geteuid())
+	gid := uint32(os.Getegid())
+
+	tests := []struct {
+		name        string
+		expectedUID uint32
+		expectedGID uint32
+		wantErr     bool
+	}{
+		{name: "matching uid and gid", expectedUID: uid, expectedGID: gid, wantErr: false},
+		{name: "mismatched uid only", expectedUID: uid + 1, expectedGID: gid, wantErr: true},
+		{name: "mismatched gid only", expectedUID: uid, expectedGID: gid + 1, wantErr: true},
+		{name: "mismatched uid and gid", expectedUID: uid + 1, expectedGID: gid + 1, wantErr: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkOwnership(cfgPath, info, tc.expectedUID, tc.expectedGID)
+			if tc.wantErr && err == nil {
+				t.Errorf("expected ownership error, got nil")
+			}
+			if !tc.wantErr && err != nil {
+				t.Errorf("expected no error, got: %v", err)
+			}
+		})
+	}
+}

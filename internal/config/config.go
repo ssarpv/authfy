@@ -13,6 +13,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -70,6 +71,14 @@ func Load(cfgPath string, user string) (*Config, error) {
 	if perm := info.Mode().Perm(); perm&0o077 != 0 {
 		return nil, fmt.Errorf("config file %q has insecure permissions %04o; must not be accessible by group or others (expected 0600 or 0400)", cfgPath, perm)
 	}
+	expectedUID := uint32(os.Geteuid())
+	expectedGID := uint32(os.Getegid())
+	if expectedUID == 0 {
+		expectedGID = 0
+	}
+	if err := checkOwnership(cfgPath, info, expectedUID, expectedGID); err != nil {
+		return nil, err
+	}
 
 	raw := rawConfig{
 		Config: Config{
@@ -96,6 +105,17 @@ func Load(cfgPath string, user string) (*Config, error) {
 	}
 
 	return &cfg, nil
+}
+
+func checkOwnership(cfgPath string, info os.FileInfo, expectedUID, expectedGID uint32) error {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return fmt.Errorf("config file %q: unable to determine file ownership", cfgPath)
+	}
+	if stat.Uid != expectedUID || stat.Gid != expectedGID {
+		return fmt.Errorf("config file %q has insecure ownership UID: %d GID: %d; expected %d:%d", cfgPath, stat.Uid, stat.Gid, expectedUID, expectedGID)
+	}
+	return nil
 }
 
 func validateUsers(base Config, users []userConfig) error {
