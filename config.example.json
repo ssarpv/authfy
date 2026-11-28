@@ -12,6 +12,7 @@
     "::1",
     "192.168.1.0/24"
   ],
+  "notification_priority": 3,
   "users": [
     {
       "pam_user": "user",
@@ -19,7 +20,8 @@
       "ntfy_username": "",
       "ntfy_password": "",
       "ntfy_base_topic": "authfy-",
-      "ntfy_request_topic": "ssh-2fa"
+      "ntfy_request_topic": "ssh-2fa",
+      "notification_priority": 4
     }
   ]
 }

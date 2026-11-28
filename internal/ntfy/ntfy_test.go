@@ -115,8 +115,21 @@ func TestSend(t *testing.T) {
 			t.Errorf("unexpected auth header: %s", r.Header.Get("Authorization"))
 		}
 
+		rawBody, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("failed to read body: %v", err)
+		}
+
+		var rawPayload map[string]any
+		if err := json.Unmarshal(rawBody, &rawPayload); err != nil {
+			t.Errorf("failed to decode raw body: %v", err)
+		}
+		if got, ok := rawPayload["priority"]; !ok || got != float64(4) {
+			t.Errorf("expected lowercase JSON key priority=4, got %v (present=%v)", got, ok)
+		}
+
 		var received Notification
-		if err := json.NewDecoder(r.Body).Decode(&received); err != nil {
+		if err := json.Unmarshal(rawBody, &received); err != nil {
 			t.Errorf("failed to decode body: %v", err)
 		}
 
@@ -126,6 +139,9 @@ func TestSend(t *testing.T) {
 
 		if received.Message != "Testing" {
 			t.Errorf("expected message Testing, got %s", received.Message)
+		}
+		if received.Priority != 4 {
+			t.Errorf("expected priority 4, got %d", received.Priority)
 		}
 		w.WriteHeader(http.StatusOK)
 	}))
@@ -139,8 +155,9 @@ func TestSend(t *testing.T) {
 	})
 
 	err := client.Send(context.Background(), Notification{
-		Topic:   "alice-ssh-2fa",
-		Message: "Testing",
+		Topic:    "alice-ssh-2fa",
+		Message:  "Testing",
+		Priority: 4,
 	})
 	if err != nil {
 		t.Fatalf("expected no error, got %v", err)

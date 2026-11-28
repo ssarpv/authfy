@@ -22,24 +22,26 @@ const DefaultConfigPath = "/etc/authfy/authfy_config.json"
 
 // Config holds runtime settings loaded from the authfy configuration file.
 type Config struct {
-	NtfyURL          string   `json:"ntfy_base_url"`
-	NtfyToken        string   `json:"ntfy_token"`
-	NtfyUsername     string   `json:"ntfy_username"`
-	NtfyPassword     string   `json:"ntfy_password"`
-	NtfyTopicBase    string   `json:"ntfy_base_topic"`
-	NtfyRequestTopic string   `json:"ntfy_request_topic"`
-	AuthTimeout      int      `json:"auth_timeout"`
-	LogPath          string   `json:"log_path"`
-	WhitelistedIPs   []string `json:"whitelisted_ips"`
+	NtfyURL              string   `json:"ntfy_base_url"`
+	NtfyToken            string   `json:"ntfy_token"`
+	NtfyUsername         string   `json:"ntfy_username"`
+	NtfyPassword         string   `json:"ntfy_password"`
+	NtfyTopicBase        string   `json:"ntfy_base_topic"`
+	NtfyRequestTopic     string   `json:"ntfy_request_topic"`
+	AuthTimeout          int      `json:"auth_timeout"`
+	LogPath              string   `json:"log_path"`
+	WhitelistedIPs       []string `json:"whitelisted_ips"`
+	NotificationPriority int      `json:"notification_priority"`
 }
 
 type userConfig struct {
-	PAMUser          string `json:"pam_user"`
-	NtfyToken        string `json:"ntfy_token"`
-	NtfyUsername     string `json:"ntfy_username"`
-	NtfyPassword     string `json:"ntfy_password"`
-	NtfyTopicBase    string `json:"ntfy_base_topic"`
-	NtfyRequestTopic string `json:"ntfy_request_topic"`
+	PAMUser              string `json:"pam_user"`
+	NtfyToken            string `json:"ntfy_token"`
+	NtfyUsername         string `json:"ntfy_username"`
+	NtfyPassword         string `json:"ntfy_password"`
+	NtfyTopicBase        string `json:"ntfy_base_topic"`
+	NtfyRequestTopic     string `json:"ntfy_request_topic"`
+	NotificationPriority *int   `json:"notification_priority"`
 }
 
 type rawConfig struct {
@@ -82,7 +84,8 @@ func Load(cfgPath string, user string) (*Config, error) {
 
 	raw := rawConfig{
 		Config: Config{
-			AuthTimeout: 30,
+			AuthTimeout:          30,
+			NotificationPriority: 3,
 		},
 	}
 
@@ -154,6 +157,9 @@ func applyUser(cfg *Config, u userConfig) {
 	if u.NtfyRequestTopic != "" {
 		cfg.NtfyRequestTopic = u.NtfyRequestTopic
 	}
+	if u.NotificationPriority != nil {
+		cfg.NotificationPriority = *u.NotificationPriority
+	}
 }
 
 // Validate checks that required fields are present and well-formed.
@@ -170,6 +176,9 @@ func (c *Config) Validate() error {
 	}
 	if c.AuthTimeout <= 0 {
 		return fmt.Errorf("auth_timeout must be greater than 0, got %d", c.AuthTimeout)
+	}
+	if c.NotificationPriority < 1 || c.NotificationPriority > 5 {
+		return fmt.Errorf("notification_priority must be between 1 and 5, got %d", c.NotificationPriority)
 	}
 	for _, entry := range c.WhitelistedIPs {
 		trimmed := strings.TrimSpace(entry)

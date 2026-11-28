@@ -21,6 +21,7 @@ type Notification struct {
 	Message    string   `json:"message,omitempty"`
 	SequenceID string   `json:"sequence_id,omitempty"`
 	Actions    []Action `json:"actions,omitempty"`
+	Priority   int      `json:"priority,omitempty"`
 }
 
 // StreamResponse represents an event emitted by a ntfy JSON stream.

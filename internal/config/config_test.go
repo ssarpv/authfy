@@ -62,6 +62,9 @@ func TestLoad_ValidFile(t *testing.T) {
 	if cfg.Timeout() != 30*time.Second {
 		t.Errorf("expected Timeout() to be 30s, got %v", cfg.Timeout())
 	}
+	if cfg.NotificationPriority != 3 {
+		t.Errorf("expected default NotificationPriority to be 3, got %d", cfg.NotificationPriority)
+	}
 }
 
 func TestLoad_MissingFile(t *testing.T) {
@@ -174,6 +177,41 @@ func TestLoad_Validation(t *testing.T) {
 			rawJSON: `{"ntfy_base_url":"https://ntfy.example.com","ntfy_request_topic":"ssh-2fa","users":[{"pam_user":"bob","ntfy_request_topic":"   "}]}`,
 			wantErr: true,
 		},
+		{
+			name:    "valid notification_priority min (1)",
+			rawJSON: `{"ntfy_base_url":"https://ntfy.example.com","ntfy_request_topic":"ssh-2fa","notification_priority":1}`,
+			wantErr: false,
+		},
+		{
+			name:    "valid notification_priority max (5)",
+			rawJSON: `{"ntfy_base_url":"https://ntfy.example.com","ntfy_request_topic":"ssh-2fa","notification_priority":5}`,
+			wantErr: false,
+		},
+		{
+			name:    "zero notification_priority",
+			rawJSON: `{"ntfy_base_url":"https://ntfy.example.com","ntfy_request_topic":"ssh-2fa","notification_priority":0}`,
+			wantErr: true,
+		},
+		{
+			name:    "negative notification_priority",
+			rawJSON: `{"ntfy_base_url":"https://ntfy.example.com","ntfy_request_topic":"ssh-2fa","notification_priority":-1}`,
+			wantErr: true,
+		},
+		{
+			name:    "too high notification_priority",
+			rawJSON: `{"ntfy_base_url":"https://ntfy.example.com","ntfy_request_topic":"ssh-2fa","notification_priority":6}`,
+			wantErr: true,
+		},
+		{
+			name:    "user entry explicit zero notification_priority",
+			rawJSON: `{"ntfy_base_url":"https://ntfy.example.com","ntfy_request_topic":"ssh-2fa","users":[{"pam_user":"bob","notification_priority":0}]}`,
+			wantErr: true,
+		},
+		{
+			name:    "user entry out-of-range notification_priority",
+			rawJSON: `{"ntfy_base_url":"https://ntfy.example.com","ntfy_request_topic":"ssh-2fa","users":[{"pam_user":"bob","notification_priority":6}]}`,
+			wantErr: true,
+		},
 	}
 
 	for _, tc := range tests {
@@ -207,12 +245,14 @@ func TestLoad_PerUserOverrides(t *testing.T) {
 		"ntfy_password": "global_password",
 		"ntfy_base_topic": "global-",
 		"ntfy_request_topic": "ssh-2fa",
+		"notification_priority": 4,
 		"users": [
 			{
 				"pam_user": "alice",
 				"ntfy_token": "tk_alice",
 				"ntfy_base_topic": "alice-",
-				"ntfy_request_topic": "alice-2fa"
+				"ntfy_request_topic": "alice-2fa",
+				"notification_priority": 5
 			},
 			{
 				"pam_user": "bob",
@@ -248,6 +288,9 @@ func TestLoad_PerUserOverrides(t *testing.T) {
 		if cfg.NtfyRequestTopic != "alice-2fa" {
 			t.Errorf("expected NtfyRequestTopic alice-2fa, got %q", cfg.NtfyRequestTopic)
 		}
+		if cfg.NotificationPriority != 5 {
+			t.Errorf("expected NotificationPriority 5, got %d", cfg.NotificationPriority)
+		}
 	})
 
 	t.Run("matching user with basic auth clears global token and inherits topics", func(t *testing.T) {
@@ -263,6 +306,9 @@ func TestLoad_PerUserOverrides(t *testing.T) {
 		}
 		if cfg.NtfyTopicBase != "global-" || cfg.NtfyRequestTopic != "ssh-2fa" {
 			t.Errorf("expected global topics inherited, got base=%q req=%q", cfg.NtfyTopicBase, cfg.NtfyRequestTopic)
+		}
+		if cfg.NotificationPriority != 4 {
+			t.Errorf("expected global NotificationPriority 4 inherited, got %d", cfg.NotificationPriority)
 		}
 	})
 
