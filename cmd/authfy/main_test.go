@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -37,7 +38,8 @@ func runApp(t *testing.T, binPath, cfgPath, rhost string) int {
 	cmd.Env = append(os.Environ(),
 		"PAM_USER=alice",
 		"PAM_RHOST="+rhost,
-		"PAM_TYPE=auth")
+		"PAM_TYPE=auth",
+		"PAM_SERVICE=sshd")
 
 	err := cmd.Run()
 	if err == nil {
@@ -186,6 +188,11 @@ func TestE2E(t *testing.T) {
 		return cfg, cfgPath
 	}
 
+	hostname, err := os.Hostname()
+	if err != nil || strings.TrimSpace(hostname) == "" {
+		hostname = "unknown"
+	}
+
 	t.Run("Whitelist_Accept", func(t *testing.T) {
 		cfg, cfgPath := writeTestConfig(t)
 
@@ -198,7 +205,8 @@ func TestE2E(t *testing.T) {
 		if err != nil {
 			t.Fatalf("failed to read log file: %v", err)
 		}
-		if !strings.Contains(string(logData), "WHITELIST_ACCEPT: For user alice from 127.0.0.1") {
+		wantLog := fmt.Sprintf("WHITELIST_ACCEPT: sshd login for alice@%s from IP 127.0.0.1", hostname)
+		if !strings.Contains(string(logData), wantLog) {
 			t.Errorf("unexpected log output: %s", string(logData))
 		}
 	})
@@ -231,7 +239,8 @@ func TestE2E(t *testing.T) {
 		if err != nil {
 			t.Fatalf("failed to read log file: %v", err)
 		}
-		if !strings.Contains(string(logData), "EXPLICIT_ACCEPT: For user alice from 8.8.8.8") {
+		wantLog := fmt.Sprintf("EXPLICIT_ACCEPT: sshd login for alice@%s from IP 8.8.8.8", hostname)
+		if !strings.Contains(string(logData), wantLog) {
 			t.Errorf("unexpected log output: %s", string(logData))
 		}
 	})
@@ -264,7 +273,8 @@ func TestE2E(t *testing.T) {
 		if err != nil {
 			t.Fatalf("failed to read log file: %v", err)
 		}
-		if !strings.Contains(string(logData), "EXPLICIT_REJECT: For user alice from 8.8.8.8") {
+		wantLog := fmt.Sprintf("EXPLICIT_REJECT: sshd login for alice@%s from IP 8.8.8.8", hostname)
+		if !strings.Contains(string(logData), wantLog) {
 			t.Errorf("unexpected log output: %s", string(logData))
 		}
 	})
@@ -281,7 +291,8 @@ func TestE2E(t *testing.T) {
 		if err != nil {
 			t.Fatalf("failed to read log file: %v", err)
 		}
-		if !strings.Contains(string(logData), "IMPLICIT_REJECT: For user alice from 8.8.8.8") {
+		wantLog := fmt.Sprintf("IMPLICIT_REJECT: sshd login for alice@%s from IP 8.8.8.8", hostname)
+		if !strings.Contains(string(logData), wantLog) {
 			t.Errorf("unexpected log output: %s", string(logData))
 		}
 	})
@@ -408,6 +419,12 @@ func TestCLI_Behavior(t *testing.T) {
 }
 
 func TestRun_MockNtfyFlow(t *testing.T) {
+	hostname, err := os.Hostname()
+	if err != nil || strings.TrimSpace(hostname) == "" {
+		hostname = "unknown"
+	}
+	wantNotificationMsg := fmt.Sprintf("sshd login for alice@%s from IP 203.0.113.5", hostname)
+
 	tests := []struct {
 		name           string
 		reply          string
@@ -420,21 +437,21 @@ func TestRun_MockNtfyFlow(t *testing.T) {
 			name:           "explicit accept",
 			reply:          "ACCEPT",
 			wantExitCode:   0,
-			wantLogEntry:   "EXPLICIT_ACCEPT: For user alice from 203.0.113.5",
+			wantLogEntry:   "EXPLICIT_ACCEPT: " + wantNotificationMsg,
 			wantFinalTitle: "EXPLICIT_ACCEPT",
 		},
 		{
 			name:           "explicit reject",
 			reply:          "REJECT",
 			wantExitCode:   1,
-			wantLogEntry:   "EXPLICIT_REJECT: For user alice from 203.0.113.5",
+			wantLogEntry:   "EXPLICIT_REJECT: " + wantNotificationMsg,
 			wantFinalTitle: "EXPLICIT_REJECT",
 		},
 		{
 			name:           "signal cancellation updates notification and rejects",
 			cancelCtx:      true,
 			wantExitCode:   1,
-			wantLogEntry:   "IMPLICIT_REJECT: For user alice from 203.0.113.5",
+			wantLogEntry:   "IMPLICIT_REJECT: " + wantNotificationMsg,
 			wantFinalTitle: "IMPLICIT_REJECT",
 		},
 	}
@@ -442,8 +459,10 @@ func TestRun_MockNtfyFlow(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			var (
-				mu         sync.Mutex
-				finalTitle string
+				mu          sync.Mutex
+				sentMessage string
+				finalTitle  string
+				finalBody   string
 			)
 			sendReceived := make(chan struct{}, 1)
 
@@ -470,14 +489,22 @@ func TestRun_MockNtfyFlow(t *testing.T) {
 					case <-r.Context().Done():
 					}
 				case r.Method == http.MethodPost && r.URL.Path == "/":
+					var notif ntfy.Notification
+					if err := json.NewDecoder(r.Body).Decode(&notif); err == nil {
+						mu.Lock()
+						sentMessage = notif.Message
+						mu.Unlock()
+					}
 					w.WriteHeader(http.StatusOK)
 					select {
 					case sendReceived <- struct{}{}:
 					default:
 					}
 				case r.Method == http.MethodPost && r.URL.Path == "/test-ssh-2fa":
+					body, _ := io.ReadAll(r.Body)
 					mu.Lock()
 					finalTitle = r.Header.Get("X-Title")
+					finalBody = string(body)
 					mu.Unlock()
 					w.WriteHeader(http.StatusOK)
 				default:
@@ -525,6 +552,8 @@ func TestRun_MockNtfyFlow(t *testing.T) {
 					return "203.0.113.5"
 				case "PAM_TYPE":
 					return "auth"
+				case "PAM_SERVICE":
+					return "sshd"
 				default:
 					return ""
 				}
@@ -544,10 +573,18 @@ func TestRun_MockNtfyFlow(t *testing.T) {
 			}
 
 			mu.Lock()
+			gotSentMessage := sentMessage
 			gotTitle := finalTitle
+			gotFinalBody := finalBody
 			mu.Unlock()
+			if gotSentMessage != wantNotificationMsg {
+				t.Errorf("expected sent notification message %q, got %q", wantNotificationMsg, gotSentMessage)
+			}
 			if gotTitle != tc.wantFinalTitle {
 				t.Errorf("expected final notification title %q, got %q", tc.wantFinalTitle, gotTitle)
+			}
+			if gotFinalBody != wantNotificationMsg {
+				t.Errorf("expected final notification body %q, got %q", wantNotificationMsg, gotFinalBody)
 			}
 		})
 	}

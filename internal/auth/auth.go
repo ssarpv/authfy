@@ -20,10 +20,26 @@ import (
 
 // Request holds metadata for a single PAM authentication attempt.
 type Request struct {
-	User      string
-	RHost     string
-	PAMType   string
-	RequestID string
+	User       string
+	RHost      string
+	PAMType    string
+	PAMService string
+	RequestID  string
+	Hostname   string
+}
+
+// NotificationMessage formats a human-readable summary of the authentication request
+// for push notifications.
+func (r *Request) NotificationMessage() string {
+	service := strings.TrimSpace(r.PAMService)
+	hostname := strings.TrimSpace(r.Hostname)
+	if hostname == "" {
+		hostname = "unknown"
+	}
+	if service == "" {
+		return fmt.Sprintf("Login for %s@%s from IP %s", r.User, hostname, r.RHost)
+	}
+	return fmt.Sprintf("%s login for %s@%s from IP %s", service, r.User, hostname, r.RHost)
 }
 
 // RecordAccept updates the pending ntfy notification (when client is non-nil) and
@@ -36,7 +52,7 @@ func RecordAccept(ctx context.Context, client *ntfy.Client, request *Request, cf
 
 	if client != nil {
 		if err := client.Update(ctx, cfg.NtfyRequestTopic, request.RequestID, ntfy.Notification{
-			Message: fmt.Sprintf("For user %s from IP %s", request.User, request.RHost),
+			Message: request.NotificationMessage(),
 			Title:   fmt.Sprintf("%s_ACCEPT", responseType),
 		}); err != nil {
 			logWarning(errOut, "failed to update notification: %v", err)
@@ -65,7 +81,7 @@ func RecordReject(ctx context.Context, client *ntfy.Client, request *Request, cf
 
 	if client != nil {
 		if err := client.Update(ctx, cfg.NtfyRequestTopic, request.RequestID, ntfy.Notification{
-			Message: fmt.Sprintf("For user %s from IP %s", request.User, request.RHost),
+			Message: request.NotificationMessage(),
 			Title:   fmt.Sprintf("%s_REJECT", responseType),
 		}); err != nil {
 			logWarning(errOut, "failed to update notification: %v", err)
@@ -125,6 +141,16 @@ func writeToLog(request *Request, cfg *config.Config, isAccepted bool, responseT
 	defer f.Close()
 
 	timestamp := time.Now().Format(time.RFC3339)
-	_, err = fmt.Fprintf(f, "%s %s_%s: For user %s from %s\n", timestamp, responseType, acceptance, sanitizeLogField(request.User), sanitizeRHost(request.RHost))
+	_, err = fmt.Fprintf(
+		f,
+		"%s %s_%s: %s login for %s@%s from IP %s\n",
+		timestamp,
+		responseType,
+		acceptance,
+		sanitizeLogField(request.PAMService),
+		sanitizeLogField(request.User),
+		sanitizeLogField(request.Hostname),
+		sanitizeRHost(request.RHost),
+	)
 	return err
 }

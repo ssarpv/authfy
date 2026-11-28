@@ -58,11 +58,18 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 		return 0
 	}
 
+	hostname, err := os.Hostname()
+	if err != nil || strings.TrimSpace(hostname) == "" {
+		hostname = "unknown"
+	}
+
 	request := auth.Request{
-		User:      getenv("PAM_USER"),
-		RHost:     getenv("PAM_RHOST"),
-		PAMType:   getenv("PAM_TYPE"),
-		RequestID: uuid.New().String(),
+		User:       getenv("PAM_USER"),
+		RHost:      getenv("PAM_RHOST"),
+		PAMType:    getenv("PAM_TYPE"),
+		PAMService: getenv("PAM_SERVICE"),
+		RequestID:  uuid.New().String(),
+		Hostname:   hostname,
 	}
 
 	cfg, err := config.Load(cfgPath, request.User)
@@ -93,7 +100,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdout,
 
 	notification := ntfy.Notification{
 		Topic:   fmt.Sprintf("%s%s", cfg.NtfyTopicBase, cfg.NtfyRequestTopic),
-		Message: fmt.Sprintf("For user %s from IP %s", request.User, request.RHost),
+		Message: request.NotificationMessage(),
 		Title:   "Authentication request",
 		Actions: []ntfy.Action{
 			{
